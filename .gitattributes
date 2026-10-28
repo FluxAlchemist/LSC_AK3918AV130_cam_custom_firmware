@@ -1,2 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Files that run or are read on the camera / under WSL must stay LF even on
+# Windows checkouts (CRLF breaks sh: "set: pipefail: invalid option name").
+*.sh text eol=lf
+tools/firmware_patch_templates/** text eol=lf
