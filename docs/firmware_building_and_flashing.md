@@ -46,10 +46,13 @@ If anything goes wrong during testing or you wish to revert to stock Tuya:
   ```sh
   sh /mnt/restore.sh
   ```
-- **Restore ALL partitions (full factory state):**
+- **Restore ALL partitions (full factory state)**, from a UART `init=/bin/sh` shell without
+  mounting `/etc/config` (in a normal boot CONFIG is a live jffs2 mount; the script refuses):
   ```sh
   sh /mnt/restore_full_firmware.sh
   ```
+
+Both use `flash_tool` (per-block read-back + retry), so `restore.sh` is safe over Telnet.
 
 ---
 

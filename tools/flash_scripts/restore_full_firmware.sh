@@ -1,47 +1,33 @@
 #!/bin/sh
 # restore_full_firmware.sh — restore ALL partitions to the original stock dump
 # (full recovery: UBOOT/ENV/ENVBK/DTB/KERNEL/ROOTFS/CONFIG/APP, not just APP)
-# Expects: /mnt/original_firmware/mtdblock0.bin .. mtdblock7.bin
-# Run from a UART root shell: sh /mnt/restore_full_firmware.sh
+# Expects: /mnt/original_firmware/mtdblock0.bin .. mtdblock7.bin, /mnt/flash_tool
 #
-# Writes partition-by-partition (not a single dd of full_flash.bin to a raw
-# /dev/mtd0 device) since each mtdblockN.bin is exactly what was originally
-# dumped from and matches /dev/mtdblockN 1:1 — same safe method already used
-# throughout this project.
+# Writes partition-by-partition with flash_tool (raw /dev/mtdN char device,
+# per-4KB-block read-back + retry), since each mtdblockN.bin is exactly what
+# was originally dumped and matches its partition 1:1.
+#
+# Run from a UART `init=/bin/sh` shell WITHOUT mounting /etc/config:
+# sh /mnt/restore_full_firmware.sh
+# This is not about DMA contention (flash_tool handles that) but about mounts:
+# in a normal boot CONFIG is a live jffs2 mount at /etc/config and can write
+# itself back over the restored data. To restore only APP, use restore.sh,
+# which is fine over Telnet.
 
 SRC=/mnt/original_firmware
+TOOL=/mnt/flash_tool
 
-# index:device:expected_size:name
+# index:expected_size:name — char device is /dev/mtdN, major 90, minor 2*N (RW)
 PARTS="
-0:/dev/mtdblock0:204800:UBOOT
-1:/dev/mtdblock1:4096:ENV
-2:/dev/mtdblock2:4096:ENVBK
-3:/dev/mtdblock3:65536:DTB
-4:/dev/mtdblock4:1572864:KERNEL
-5:/dev/mtdblock5:1032192:ROOTFS
-6:/dev/mtdblock6:262144:CONFIG
-7:/dev/mtdblock7:5242880:APP
+0:204800:UBOOT
+1:4096:ENV
+2:4096:ENVBK
+3:65536:DTB
+4:1572864:KERNEL
+5:1032192:ROOTFS
+6:262144:CONFIG
+7:5242880:APP
 "
-
-# busybox dd has no status=progress, and its default bs=512 is dead slow
-# (207KB/s observed flashing APP alone) — bs=64k fixes that; this heartbeat
-# covers whatever time is still needed so a flash in progress never looks
-# like a hang, which matters even more here across 8 partitions in a row.
-dd_with_progress() {
-    dd if="$1" of="$2" bs=64k 2>/tmp/dd_err &
-    DDPID=$!
-    SECS=0
-    while kill -0 $DDPID 2>/dev/null; do
-        printf "\r    ... still writing (%ds elapsed)" "$SECS"
-        sleep 1
-        SECS=$((SECS+1))
-    done
-    wait $DDPID
-    RET=$?
-    echo ""
-    [ $RET -ne 0 ] && cat /tmp/dd_err
-    return $RET
-}
 
 # `wc` is not symlinked in this device's rootfs busybox (only present via
 # the APP partition's own coreutils) — using it here would silently break
@@ -57,13 +43,24 @@ get_size() {
     echo "$S"
 }
 
+if [ ! -f "$TOOL" ]; then
+    echo "ERROR: Flash tool $TOOL not found. Please compile it and copy to SD card root."
+    exit 1
+fi
+
+if grep -q " /etc/config " /proc/mounts 2>/dev/null; then
+    echo "ERROR: /etc/config is mounted (normal boot?). Run this from a UART init=/bin/sh"
+    echo "shell without mounting CONFIG, or use restore.sh to restore only APP."
+    exit 1
+fi
+
 echo "Checking all partition images before touching anything..."
 for P in $PARTS; do
     IDX=$(echo $P | cut -d: -f1)
-    DEV=$(echo $P | cut -d: -f2)
-    EXPECT=$(echo $P | cut -d: -f3)
-    NAME=$(echo $P | cut -d: -f4)
+    EXPECT=$(echo $P | cut -d: -f2)
+    NAME=$(echo $P | cut -d: -f3)
     IMG="$SRC/mtdblock${IDX}.bin"
+    DEV="/dev/mtd${IDX}"
     if [ ! -f "$IMG" ]; then
         echo "ERROR: $IMG not found — aborting, nothing has been written"
         exit 1
@@ -72,6 +69,9 @@ for P in $PARTS; do
     if [ "$SIZE" -ne "$EXPECT" ]; then
         echo "ERROR: $IMG is $SIZE bytes, expected $EXPECT ($NAME) — aborting, nothing has been written"
         exit 1
+    fi
+    if [ ! -c "$DEV" ]; then
+        mknod "$DEV" c 90 $((IDX * 2)) || { echo "ERROR: failed to create device node $DEV"; exit 1; }
     fi
     echo "  OK: $NAME -> $DEV ($SIZE bytes)"
 done
@@ -88,12 +88,12 @@ fi
 
 for P in $PARTS; do
     IDX=$(echo $P | cut -d: -f1)
-    DEV=$(echo $P | cut -d: -f2)
-    NAME=$(echo $P | cut -d: -f4)
-    IMG="$SRC/mtdblock${IDX}.bin"
-    echo "Flashing $NAME -> $DEV ..."
-    dd_with_progress "$IMG" "$DEV" || { echo "ERROR: dd failed on $DEV, STOP and investigate before rebooting"; exit 1; }
+    NAME=$(echo $P | cut -d: -f3)
+    echo "Flashing $NAME -> /dev/mtd${IDX} ..."
+    "$TOOL" "$SRC/mtdblock${IDX}.bin" "/dev/mtd${IDX}" || {
+        echo "ERROR: flash_tool failed on $NAME — DO NOT power cycle; re-run this script."
+        exit 1
+    }
 done
-sync
 
 echo "Done. All partitions restored to stock. Disconnect and reconnect USB-C power to power cycle."
