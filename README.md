@@ -58,10 +58,14 @@ This project completely removes the proprietary Tuya cloud agent (`anyka_ipc`) a
   (see above) rather than tracking scene color temperature dynamically. In practice, the stock
   Tuya firmware doesn't appear to do dynamic AWB either in the scenes tested so far, so this may
   not be a real functional gap — but it's worth knowing if your lighting varies a lot.
-- **Two-way audio (speaker output) is not supported.** Microphone capture → RTP streaming
-  (camera-to-viewer audio) is fully working, but the reverse direction (playback through the
-  camera's on-board speaker, e.g. for NVR "talk" features) is not implemented. Out of scope for
-  now — may be revisited in the future.
+- **Two-way audio (speaker output) is experimental and not yet hardware-verified in this
+  repo.** `ak_rtsp` offers an ONVIF audio backchannel (G.711 PCMA/PCMU) to clients that ask for
+  it, which go2rtc does by default, so Home Assistant/Frigate "talk" works through it. The
+  playback ioctl sequence replays stock `anyka_ipc`'s captured one, and a near-identical
+  implementation has been reported working by a user in issue #2. Speaker routing, gain,
+  channel count and buffer depth are live-tunable over the :8091 control port (`talk.*`) if
+  your unit needs different values. Plain players (VLC, ffplay) never see the extra track.
+  See [Camera & Audio Pipeline](docs/camera_and_audio_pipeline.md#5-two-way-audio-talkback).
 
 ---
 
@@ -152,6 +156,14 @@ The custom `ak_rtsp` server is **path-agnostic** (it serves the 1080p video + au
 
 *(Note: `rtsp://<camera-ip>:554/main_ch` was the legacy path used by the original Tuya firmware, which continues to work seamlessly).*
 
+`ak_rtsp` serves **one RTSP client at a time**. To feed several consumers (Home Assistant,
+Frigate, a viewer), put [go2rtc](https://github.com/AlexxIT/go2rtc) in front of it and let it
+fan the stream out. go2rtc also picks up the two-way audio backchannel automatically:
+```yaml
+streams:
+  lsc_cam: rtsp://<camera-ip>:554/
+```
+
 ---
 
 ## Repository Structure
@@ -181,12 +193,11 @@ The custom `ak_rtsp` server is **path-agnostic** (it serves the 1080p video + au
 │       └── arm_atomics.S                # ARMv5TE legacy atomic stubs
 └── tools/
     ├── flash_scripts/                   # Deployment and flash management scripts
-    │   ├── install_with_flash_tool.sh   # Primary proven Telnet/UART MTD flasher
-    │   ├── install_ak_rtsp_firmware.sh  # Bare UART fallback flasher
+    │   ├── install_with_flash_tool.sh   # Verified MTD flasher (works over Telnet)
     │   ├── pad_build.sh                 # SquashFS padding & timestamp naming script
-    │   ├── restore.sh                   # Restore stock APP partition
-    │   ├── restore_full_firmware.sh     # Restore ALL stock partitions
-    │   └── ...
+    │   ├── restore.sh                   # Restore stock APP partition (flash_tool, Telnet OK)
+    │   ├── restore_full_firmware.sh     # Restore ALL stock partitions (UART shell only)
+    │   └── start_rtsp.sh                # Dev helper: restart ak_rtsp from the SD card
     ├── firmware_patch_templates/        # The actual de-Tuyafication patch (process.ini + wrapper)
     └── hardware_debug/                  # Hardware tools
         ├── lolin32_uart_bridge/         # ESP32 auto U-Boot interception firmware

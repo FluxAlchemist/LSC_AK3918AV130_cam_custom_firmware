@@ -10,25 +10,14 @@
 #include "ak_rtsp.h"
 #include "ak_ioctls.h"
 #include "audio.h"
+#include "ak_time.h"
 
 static int g_audio_fd = -1;
 
-/* Opened alongside capture. A prior debugging session
- * found the likely reason SET_MODE(0) crashed the kernel on this fd in
- * every earlier session: a fresh, path-tagged ground-truth capture (isp_hook.c
- * extended with open()/read()/write() hooks) shows real anyka_ipc opens this
- * exact device O_WRONLY (flags=0x1), not O_RDWR like this code used to —
- * and calls the identical SET_MODE(0) successfully there. Switched the open()
- * call below to O_WRONLY and re-added SET_MODE(0) to test that theory
- * directly. If it still crashes, that disproves the open-mode theory (still
- * useful — narrows the search further) rather than being a regression to
- * avoid. */
+/* Opened alongside capture, O_WRONLY like real anyka_ipc. Driven by the
+ * talkback thread below (speaker output); idle until audio arrives. */
 static int g_audio_playback_fd = -1;
 static int g_audio_loopback_fd = -1;
-
-static volatile int g_playback_running = 0;
-static volatile int g_playback_thread_started = 0;
-static pthread_t    g_playback_tid;
 
 static volatile int g_audio_running = 0;
 static pthread_t    g_audio_tid;
@@ -85,72 +74,272 @@ static volatile uint32_t g_ring_read  = 0; /* total periods consumed */
  * consecutive failures and stop cleanly instead. */
 #define AUDIO_MAX_CONSECUTIVE_FAILS 5
 
-/* Configures the playback fd matching the real, path-tagged ground-truth
- * order: SET_STATE(0) -> SET_MODE(0) ->
- * SET_RATE(8000) -> SET_PERIODS(4) -> SET_STATE(4). SET_MODE(0) is skipped
- * below — confirmed to still crash the kernel even with the
- * O_WRONLY open fix, same signature every time. Root cause is
- * unresolved (unlike capture_ioctl's dispatch, playback_ioctl's real
- * dispatch hasn't been decompiled/read yet — that would be the next Ghidra
- * step if playback support is ever needed). Skipped for now since playback
- * isn't required for the actual goal (capture) and this crash was
- * repeatedly blocking us from observing capture's own read() result. All
- * steps here are non-fatal (AUDIO_IOC_WARN) — this is a best-effort peer
- * stream for capture's benefit, not something we depend on ourselves. */
-static void audio_configure_playback(void)
+/* -------------------------------------------------------------------------
+ * Talkback (speaker output, fed by rtsp.c's ONVIF audio backchannel).
+ *
+ * History: this used to be a silence-writer thread kept around on the theory
+ * that capture needed a running sibling stream. Its write() always failed
+ * with EPERM, and adding SET_MODE(0) crashed the kernel. Both are explained
+ * by the real ioctl names (see ak_ioctls.h, "REAL NAMES"): SET_MODE is
+ * RESUME, and playback was never PREPAREd — the same missing commit step
+ * that blocked capture until GET_PARS was understood. Capture has since been
+ * proven to work on its own, so the thread is gone and the playback fd is
+ * only driven when there is something to play.
+ *
+ * Flow: rtsp.c decodes G.711 RTP payloads into g_talk_ring (8 kHz mono).
+ * talk_loop() waits for TALK_PREFILL samples of jitter buffer, starts the
+ * stream with stock's exact playback sequence, writes one chunk at a time
+ * (silence-padded through short gaps — write() blocks at the DAC's rate,
+ * which paces the loop), and after TALK_IDLE_MS without data mutes the
+ * route and stops writing. The next burst re-PREPAREs from scratch (armSeb's
+ * hardware-tested talkback patch does the same).
+ *
+ * Stock values are the defaults; the knobs that differ between the stock
+ * capture and other people's working players (channels, routing, gain,
+ * buffer depth) are live-tunable via control.c (talk.*) for hardware
+ * testing without a rebuild.
+ * ------------------------------------------------------------------------- */
+#define TALK_RING        16384  /* samples (~2 s @ 8 kHz) */
+#define TALK_PREFILL       480  /* 60 ms jitter buffer before starting */
+#define TALK_IDLE_MS      1000  /* no data for this long -> stop + mute */
+#define TALK_CHUNK         256  /* mono samples per write() (32 ms) */
+#define TALK_PERIOD_FRAMES 512  /* PREPARE period, in frames: 1024 B mono = stock */
+
+static pthread_mutex_t g_talk_lock = PTHREAD_MUTEX_INITIALIZER;
+static int16_t  g_talk_ring[TALK_RING];
+static uint32_t g_talk_head, g_talk_tail;           /* head = write, tail = read */
+
+/* Stock's values (mono, gain 4, route 4 = DAC) except the period count:
+ * stock's 16 x 64 ms is ~1 s of driver-side buffering, which is pure added
+ * latency once the silence padding keeps it full; 4 keeps it at ~256 ms. */
+static talk_cfg_t g_talk_cfg = { .gain = 4, .src = 4, .channels = 1,
+                                 .periods = 4, .duplex = 0 };
+
+static volatile int g_talk_active = 0;
+static volatile int g_talk_running = 0;
+static volatile int g_talk_thread_started = 0;
+static pthread_t    g_talk_tid;
+
+static int g_mic_gain = 2;   /* audio_init_capture()'s stock "SET_PERIODS(2)" */
+
+void audio_talk_get_cfg(talk_cfg_t *out)
 {
-    if (g_audio_playback_fd < 0) return;
-
-    int32_t v;
-
-    v = 0;
-    AUDIO_IOC_WARN("playback SET_STATE(0)", ioctl(g_audio_playback_fd, AKPCM_IOC_SET_STATE, &v));
-
-    v = AUDIO_SAMPLE_RATE;
-    AUDIO_IOC_WARN("playback SET_RATE", ioctl(g_audio_playback_fd, AKPCM_IOC_SET_RATE, &v));
-
-    v = 4;
-    AUDIO_IOC_WARN("playback SET_PERIODS(4)", ioctl(g_audio_playback_fd, AKPCM_IOC_SET_PERIODS, &v));
-
-    v = 4;
-    AUDIO_IOC_WARN("playback SET_STATE(4)", ioctl(g_audio_playback_fd, AKPCM_IOC_SET_STATE, &v));
-
-    printf("[ak_rtsp] audio: %s configured+started (%dHz/%dch/%dbit)\n",
-           DEV_PCM_PLAYBACK, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, AUDIO_BITS);
+    pthread_mutex_lock(&g_talk_lock);
+    *out = g_talk_cfg;
+    pthread_mutex_unlock(&g_talk_lock);
 }
 
-/* Keeps the playback fd actively streaming for the duration of capture —
- * the real test of a theory:
- * whether capture's read() EPERM needs a sibling stream genuinely running,
- * not merely open/configured. Writes silence; audible output is a non-issue
- * since the speaker path is out of scope for this project. Same
- * retry-cap/backoff discipline as the capture loop. */
-static void *audio_playback_loop(void *arg)
+void audio_talk_set_cfg(const talk_cfg_t *in)
+{
+    pthread_mutex_lock(&g_talk_lock);
+    g_talk_cfg = *in;
+    pthread_mutex_unlock(&g_talk_lock);
+}
+
+int audio_talk_active(void) { return g_talk_active; }
+
+/* ITU-T G.711 decoders (classic Sun reference implementation). */
+static int16_t alaw2lin(uint8_t a)
+{
+    a ^= 0x55;
+    int t = (a & 0x0f) << 4;
+    int seg = (a & 0x70) >> 4;
+    switch (seg) {
+    case 0:  t += 8; break;
+    case 1:  t += 0x108; break;
+    default: t += 0x108; t <<= seg - 1; break;
+    }
+    return (int16_t)((a & 0x80) ? t : -t);
+}
+
+static int16_t ulaw2lin(uint8_t u)
+{
+    u = (uint8_t)~u;
+    int t = ((u & 0x0f) << 3) + 0x84;
+    t <<= (u & 0x70) >> 4;
+    return (int16_t)((u & 0x80) ? (0x84 - t) : (t - 0x84));
+}
+
+void audio_talk_push_g711(const uint8_t *data, size_t len, int pt)
+{
+    static int warned_pt = -1;
+    if (pt != 0 && pt != 8) {
+        if (warned_pt != pt) {
+            printf("[talk] unsupported RTP payload type %d (want 0=PCMU or 8=PCMA)\n", pt);
+            warned_pt = pt;
+        }
+        return;
+    }
+    if (g_audio_playback_fd < 0) return;
+
+    pthread_mutex_lock(&g_talk_lock);
+    for (size_t i = 0; i < len; i++) {
+        if (g_talk_head - g_talk_tail >= TALK_RING)
+            g_talk_tail++;   /* full: drop the oldest sample, keep latency bounded */
+        g_talk_ring[g_talk_head % TALK_RING] = (pt == 8) ? alaw2lin(data[i]) : ulaw2lin(data[i]);
+        g_talk_head++;
+    }
+    pthread_mutex_unlock(&g_talk_lock);
+}
+
+static size_t talk_avail(void)
+{
+    pthread_mutex_lock(&g_talk_lock);
+    size_t n = g_talk_head - g_talk_tail;
+    pthread_mutex_unlock(&g_talk_lock);
+    return n;
+}
+
+/* Pops up to n samples; zero-fills the remainder. Returns samples popped. */
+static size_t talk_pop(int16_t *dst, size_t n)
+{
+    pthread_mutex_lock(&g_talk_lock);
+    size_t avail = g_talk_head - g_talk_tail, got = avail < n ? avail : n;
+    for (size_t i = 0; i < got; i++)
+        dst[i] = g_talk_ring[(g_talk_tail + i) % TALK_RING];
+    g_talk_tail += got;
+    pthread_mutex_unlock(&g_talk_lock);
+    for (size_t i = got; i < n; i++) dst[i] = 0;
+    return got;
+}
+
+static void talk_flush(void)
+{
+    pthread_mutex_lock(&g_talk_lock);
+    g_talk_tail = g_talk_head;
+    pthread_mutex_unlock(&g_talk_lock);
+}
+
+/* Stock's playback start sequence (path-tagged isp_hook capture, see
+ * ak_ioctls.h), with the tunable values substituted. */
+static int talk_start_stream(int fd, const talk_cfg_t *c)
+{
+    int32_t v;
+    struct akpcm_pars pars;
+
+    v = 0;
+    AUDIO_IOC_WARN("talk SET_SOURCES(0)", ioctl(fd, AKPCM_IOC_SET_SOURCES, &v));
+
+    memset(&pars, 0, sizeof(pars));
+    pars.format       = 0;
+    pars.rate         = AUDIO_SAMPLE_RATE;
+    pars.channels     = (uint32_t)c->channels;
+    pars.bits         = AUDIO_BITS;
+    pars.period_size  = TALK_PERIOD_FRAMES * (AUDIO_BITS / 8) * (uint32_t)c->channels;
+    pars.period_count = (uint32_t)c->periods;
+    if (ioctl(fd, AKPCM_IOC_PREPARE, &pars) < 0) {
+        printf("[talk] PREPARE failed: %s\n", strerror(errno));
+        return -1;
+    }
+    if (ioctl(fd, AKPCM_IOC_RESUME, 0) < 0) {
+        printf("[talk] RESUME failed: %s\n", strerror(errno));
+        return -1;
+    }
+
+    v = AUDIO_SAMPLE_RATE;
+    AUDIO_IOC_WARN("talk SET_RATE", ioctl(fd, AKPCM_IOC_SET_RATE, &v));
+    v = c->gain;
+    AUDIO_IOC_WARN("talk SET_GAIN", ioctl(fd, AKPCM_IOC_SET_GAIN, &v));
+    v = c->src;
+    AUDIO_IOC_WARN("talk SET_SOURCES", ioctl(fd, AKPCM_IOC_SET_SOURCES, &v));
+
+    printf("[talk] speaker ON (gain=%d src=%d ch=%d periods=%d)\n",
+           c->gain, c->src, c->channels, c->periods);
+    return 0;
+}
+
+static void talk_stop_stream(int fd)
+{
+    int32_t v = 0;
+    ioctl(fd, AKPCM_IOC_SET_SOURCES, &v);   /* mute the route, like stock's idle 0 */
+    g_talk_active = 0;
+    printf("[talk] speaker OFF\n");
+}
+
+static void *talk_loop(void *arg)
 {
     (void)arg;
+    int16_t   mono[TALK_CHUNK];
+    int16_t   stereo[TALK_CHUNK * 2];
+    int       channels = 1;
+    long long last_data_ms = 0;
+    int       consecutive_fails = 0;
 
-    int16_t silence[AUDIO_PERIOD_SAMPLES];
-    memset(silence, 0, sizeof(silence));
+    while (g_talk_running) {
+        int fd = g_audio_playback_fd;
+        size_t avail = talk_avail();
 
-    int consecutive_fails = 0;
-    while (g_playback_running) {
-        ssize_t n = write(g_audio_playback_fd, silence, sizeof(silence));
+        if (!g_talk_active) {
+            if (avail < TALK_PREFILL) { usleep(20000); continue; }
+            talk_cfg_t c;
+            audio_talk_get_cfg(&c);
+            if (talk_start_stream(fd, &c) < 0) {
+                talk_flush();
+                if (++consecutive_fails >= AUDIO_MAX_CONSECUTIVE_FAILS) {
+                    fprintf(stderr, "[talk] stream start failed %d times in a row — "
+                                    "talkback disabled\n", consecutive_fails);
+                    break;
+                }
+                usleep(500000);
+                continue;
+            }
+            channels      = c.channels;
+            g_talk_active = 1;
+            last_data_ms  = ak_mono_ms();
+        }
+
+        long long now = ak_mono_ms();
+        if (avail > 0) {
+            last_data_ms = now;
+        } else if (now - last_data_ms > TALK_IDLE_MS) {
+            talk_stop_stream(fd);
+            continue;
+        }
+
+        talk_pop(mono, TALK_CHUNK);   /* zero-filled through short gaps */
+        const void *buf = mono;
+        size_t      len = sizeof(mono);
+        if (channels == 2) {
+            for (size_t i = 0; i < TALK_CHUNK; i++)
+                stereo[2 * i] = stereo[2 * i + 1] = mono[i];
+            buf = stereo;
+            len = sizeof(stereo);
+        }
+
+        ssize_t n = write(fd, buf, len);
         if (n < 0) {
             if (errno == EINTR) continue;
-            perror("[audio] playback write");
+            printf("[talk] playback write failed: %s\n", strerror(errno));
+            talk_stop_stream(fd);
+            talk_flush();
             if (++consecutive_fails >= AUDIO_MAX_CONSECUTIVE_FAILS) {
-                fprintf(stderr,
-                        "[audio] playback write failed %d times in a row — "
-                        "stopping playback stream thread\n", consecutive_fails);
-                g_playback_running = 0;
+                fprintf(stderr, "[talk] playback write failed %d times in a row — "
+                                "talkback disabled\n", consecutive_fails);
                 break;
             }
-            usleep(200000);
+            usleep(500000);
             continue;
         }
         consecutive_fails = 0;
     }
+    if (g_talk_active) talk_stop_stream(g_audio_playback_fd);
     return NULL;
+}
+
+int audio_get_mic_gain(void) { return g_mic_gain; }
+
+int audio_set_mic_gain(int gain)
+{
+    if (gain < 0 || gain > 7) return -1;
+    if (g_audio_fd < 0) return -1;
+    int32_t v = gain;
+    if (ioctl(g_audio_fd, AKPCM_IOC_SET_GAIN, &v) < 0) {
+        printf("[audio] set mic gain %d failed: %s\n", gain, strerror(errno));
+        return -1;
+    }
+    g_mic_gain = gain;
+    printf("[audio] mic gain = %d\n", gain);
+    return 0;
 }
 
 /* Config sequence replayed byte-for-byte from a real, path-tagged anyka_ipc
@@ -242,25 +431,23 @@ fail:
     return -1;
 }
 
-/* Opens+configures playback/loopback — called AFTER the capture read thread
- * is already running (see audio_start() and the comment above
- * audio_init_capture()). Best-effort: not fatal if these fail, capture is
- * already working by this point regardless. O_WRONLY for playback matches
- * real anyka_ipc's own open() flags — was O_RDWR in every earlier
- * session. */
+/* Opens playback/loopback — called AFTER the capture read thread is already
+ * running (see audio_start() and the comment above audio_init_capture()),
+ * which is when real anyka_ipc opens them. Best-effort: not fatal if these
+ * fail, capture is already working by this point regardless. O_WRONLY for
+ * playback matches real anyka_ipc's own open() flags. Playback is left
+ * unconfigured here; talk_loop() PREPAREs it when there's audio to play. */
 static void audio_init_playback(void)
 {
     g_audio_playback_fd = open(DEV_PCM_PLAYBACK, O_WRONLY);
     if (g_audio_playback_fd < 0)
         fprintf(stderr, "audio_init: open %s failed (non-fatal): %s\n",
                 DEV_PCM_PLAYBACK, strerror(errno));
-    else
-        audio_configure_playback();
     g_audio_loopback_fd = open(DEV_PCM_LOOPBACK, O_RDWR);
     if (g_audio_loopback_fd < 0)
         fprintf(stderr, "audio_init: open %s failed (non-fatal): %s\n",
                 DEV_PCM_LOOPBACK, strerror(errno));
-    printf("[ak_rtsp] audio: playback_fd=%d (configured+started) loopback_fd=%d "
+    printf("[ak_rtsp] audio: playback_fd=%d (talkback, idle) loopback_fd=%d "
            "(held open, unconfigured)\n",
            g_audio_playback_fd, g_audio_loopback_fd);
 }
@@ -342,12 +529,12 @@ int audio_start(void)
     audio_init_playback();
 
     if (g_audio_playback_fd >= 0) {
-        g_playback_running = 1;
-        if (pthread_create(&g_playback_tid, NULL, audio_playback_loop, NULL) != 0) {
-            perror("[audio] playback pthread_create");
-            g_playback_running = 0;
+        g_talk_running = 1;
+        if (pthread_create(&g_talk_tid, NULL, talk_loop, NULL) != 0) {
+            perror("[talk] pthread_create");
+            g_talk_running = 0;
         } else {
-            g_playback_thread_started = 1;
+            g_talk_thread_started = 1;
         }
     }
 
@@ -356,10 +543,10 @@ int audio_start(void)
 
 void audio_stop(void)
 {
-    g_playback_running = 0;
-    if (g_playback_thread_started) {
-        pthread_join(g_playback_tid, NULL);
-        g_playback_thread_started = 0;
+    g_talk_running = 0;
+    if (g_talk_thread_started) {
+        pthread_join(g_talk_tid, NULL);
+        g_talk_thread_started = 0;
     }
 
     g_audio_running = 0;
@@ -383,6 +570,11 @@ int audio_get_frame(int16_t *buf, size_t max_samples, size_t *out_samples)
     size_t n = slot->n_samples;
     if (n > max_samples) n = max_samples;
     memcpy(buf, slot->samples, n * sizeof(int16_t));
+    /* Half-duplex: while the speaker is talking the mic mostly picks up the
+     * speaker itself (the talker hears their own voice echoed back) — send
+     * silence instead, unless talk.duplex was enabled. */
+    if (g_talk_active && !g_talk_cfg.duplex)
+        memset(buf, 0, n * sizeof(int16_t));
     *out_samples = n;
     g_ring_read++;
     return 1;

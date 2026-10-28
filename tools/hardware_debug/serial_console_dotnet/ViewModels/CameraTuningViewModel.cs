@@ -78,16 +78,20 @@ namespace serial_console_dotnet.ViewModels
 
         // ---- AE tuning --------------------------------------------------------
 
-        private double _aeStableRange = 10;
+        // 0 = "no override, keep sensor_isp.conf's value" for all four (the
+        // firmware's defaults). The exp_max slider's Minimum must stay 0: a
+        // clamp up to anything else fires ValueChanged and echoes a SET,
+        // and exp_max now really is the exposure ceiling (pub[0]).
+        private double _aeStableRange = 0;
         public double AeStableRange { get => _aeStableRange; set => SetProperty(ref _aeStableRange, value); }
 
-        private double _aeHoldRange = 10;
+        private double _aeHoldRange = 0;
         public double AeHoldRange { get => _aeHoldRange; set => SetProperty(ref _aeHoldRange, value); }
 
-        private double _aeSpeed = 10;
+        private double _aeSpeed = 0;
         public double AeSpeed { get => _aeSpeed; set => SetProperty(ref _aeSpeed, value); }
 
-        private double _aeExpMax = 32767;
+        private double _aeExpMax = 0;
         public double AeExpMax { get => _aeExpMax; set => SetProperty(ref _aeExpMax, value); }
 
         private bool _aeEnabled = true;

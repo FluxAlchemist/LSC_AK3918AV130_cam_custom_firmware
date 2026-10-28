@@ -29,12 +29,15 @@ int ae_get_last_stats(int *lum, uint32_t *hw_exp, uint32_t *hw_sgain, uint32_t *
 void ae_report_stats(int lum, uint32_t hw_exp, uint32_t hw_sgain, uint32_t hw_isp);
 
 /* Live-tunable AE parameters, for control.c's TCP tuning server.
- * enabled=0 freezes exposure at its current value (AE tick skipped). */
+ * enabled=0 freezes exposure at its current value (AE tick skipped).
+ * A value of 0 means "no override": the field keeps whatever sensor_isp.conf
+ * loaded, exactly like stock anyka_ipc (which never rewrites the AE attr). */
 typedef struct {
-    int stable_range;  /* exp_stable_range dead-band, pub[9] */
-    int hold_range;    /* exp_hold_range, pub[10] */
-    int speed;         /* exp_speed convergence aggressiveness, pub[11] */
-    int exp_max;       /* exp_time_max ceiling, pub[1] */
+    int stable_range;  /* exp_stable_range dead-band, pub[9] (0 = conf) */
+    int hold_range;    /* exp_hold_range, pub[10] (0 = conf) */
+    int speed;         /* exp_speed convergence aggressiveness, pub[11] (0 = conf) */
+    int exp_max;       /* exp_time_max ceiling, pub[0] (0 = conf). NOT pub[1],
+                        * which is exp_time_min — see ae.c */
     int enabled;        /* 1=tick GET_EXPOSURE normally, 0=frozen */
 } ae_tuning_t;
 

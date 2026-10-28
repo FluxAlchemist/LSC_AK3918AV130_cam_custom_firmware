@@ -117,8 +117,8 @@
                                         </StackPanel>
 
                                         <StackPanel Spacing="4">
-                                            <TextBlock Text="{x:Bind FormatParam('Exposure max', TuningViewModel.AeExpMax), Mode=OneWay}" FontSize="11" Foreground="{StaticResource TextMutedBrush}" />
-                                            <Slider x:Name="AeExpMaxSlider" Minimum="2" Maximum="32767" StepFrequency="1" Value="{x:Bind TuningViewModel.AeExpMax, Mode=TwoWay}" ValueChanged="AeExpMaxSlider_ValueChanged" />
+                                            <TextBlock Text="{x:Bind FormatParam('Exposure max (0 = conf)', TuningViewModel.AeExpMax), Mode=OneWay}" FontSize="11" Foreground="{StaticResource TextMutedBrush}" />
+                                            <Slider x:Name="AeExpMaxSlider" Minimum="0" Maximum="32767" StepFrequency="1" Value="{x:Bind TuningViewModel.AeExpMax, Mode=TwoWay}" ValueChanged="AeExpMaxSlider_ValueChanged" />
                                         </StackPanel>
                                     </StackPanel>
                                 </Border>

@@ -18,21 +18,35 @@
 #define IRCUT_GPIO_B_EN     66
 #define IR_LED_GPIO         70
 
-#define IRCUT_A_DAY         0   /* ircut_a_day_level */
+/* On some units (confirmed on a 3215672.1, issue #3) GPIO 70 is claimed by
+ * the ak_leds platform driver, so exporting it through /sys/class/gpio fails
+ * with EBUSY and every raw-GPIO write silently goes nowhere — the IR
+ * illuminator never lights and night frames are black. The LED class device
+ * drives the same line. Prefer it; raw GPIO 70 stays as the fallback for
+ * units without that node. */
+#define IR_LED_SYSFS        "/sys/class/leds/irled/brightness"
+
+static int g_irled_sysfs = 0;   /* 1 = IR_LED_SYSFS, 0 = raw GPIO 70 */
+
+#define IRCUT_A_DAY        0   /* ircut_a_day_level */
 #define IRCUT_B_DAY         1   /* ircut_b_en_day_level */
 #define IRCUT_A_NIGHT       1   /* ircut_a_night_level */
 #define IRCUT_B_NIGHT       0   /* ircut_b_en_night_level */
 
-static void gpio_write_file(const char *path, const char *val)
+static int gpio_write_file(const char *path, const char *val)
 {
     int fd = open(path, O_WRONLY);
     if (fd < 0) {
         fprintf(stderr, "[ircut] open %s: %s\n", path, strerror(errno));
-        return;
+        return -1;
     }
-    if (write(fd, val, strlen(val)) < 0)
+    int ret = 0;
+    if (write(fd, val, strlen(val)) < 0) {
         fprintf(stderr, "[ircut] write %s: %s\n", path, strerror(errno));
+        ret = -1;
+    }
     close(fd);
+    return ret;
 }
 
 static void gpio_export(int gpio)
@@ -54,11 +68,18 @@ static void gpio_direction_out(int gpio, int initial)
     gpio_write_file(path, initial ? "high" : "low");
 }
 
-static void gpio_set(int gpio, int value)
+static int gpio_set(int gpio, int value)
 {
     char path[64];
     snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/value", gpio);
-    gpio_write_file(path, value ? "1" : "0");
+    return gpio_write_file(path, value ? "1" : "0");
+}
+
+static int ir_led_set(int on)
+{
+    if (g_irled_sysfs)
+        return gpio_write_file(IR_LED_SYSFS, on ? "255" : "0");
+    return gpio_set(IR_LED_GPIO, on);
 }
 
 /* Drive the solenoid to night or day position.
@@ -108,9 +129,16 @@ int ircut_init(void)
     gpio_export(IRCUT_GPIO_B_EN);
     gpio_direction_out(IRCUT_GPIO_B_EN, IRCUT_B_DAY); /* high */
 
-    /* Export IR LED GPIO, start off. */
-    gpio_export(IR_LED_GPIO);
-    gpio_direction_out(IR_LED_GPIO, 0);
+    /* IR LED: prefer the LED class device, fall back to raw GPIO 70. Off. */
+    if (access(IR_LED_SYSFS, W_OK) == 0) {
+        g_irled_sysfs = 1;
+        ir_led_set(0);
+        printf("[ak_rtsp] ircut: IR LED via %s\n", IR_LED_SYSFS);
+    } else {
+        gpio_export(IR_LED_GPIO);
+        gpio_direction_out(IR_LED_GPIO, 0);
+        printf("[ak_rtsp] ircut: IR LED via GPIO %d\n", IR_LED_GPIO);
+    }
 
     usleep(100000);  /* 100ms settling before any pulse */
 
@@ -135,7 +163,8 @@ int ircut_init(void)
 void ircut_switch(int night)
 {
     ircut_set_state(night);
-    gpio_set(IR_LED_GPIO, night ? 1 : 0);
-    printf("[ak_rtsp] ircut: switched to %s mode (IR LED %s)\n",
-           night ? "NIGHT" : "DAY", night ? "on" : "off");
+    int led_ok = ir_led_set(night) == 0;
+    printf("[ak_rtsp] ircut: switched to %s mode (IR LED %s%s)\n",
+           night ? "NIGHT" : "DAY", night ? "on" : "off",
+           led_ok ? "" : " - FAILED, night image will be dark");
 }

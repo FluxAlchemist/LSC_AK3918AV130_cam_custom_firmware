@@ -21,13 +21,16 @@ The repository includes a dedicated Windows desktop application located in `tool
 ### 1.3 Live Camera Tuning & Embedded RTSP Preview
 - Connects directly to `ak_rtsp`'s TCP control server on port **8091**.
 - **Live Parameter Controls:** Real-time sliders and toggles for:
-  - `ae.stable_range` / `ae.hold_range` (AE dead-band widths)
-  - `ae.speed` (Convergence aggressiveness)
-  - `ae.exp_max` (Maximum exposure time ceiling)
+  - `ae.stable_range` / `ae.hold_range` (AE dead-band widths; `0` = keep `sensor_isp.conf`'s value)
+  - `ae.speed` (Convergence aggressiveness; `0` = conf)
+  - `ae.exp_max` (Maximum exposure time ceiling, AE attr `pub[0]`; `0` = conf)
   - `ae.enabled` (Freeze/unfreeze exposure for A/B testing)
   - `night.mode` (`auto`, `day`, `night`)
   - `night.trigger_hw_exp` / `night.day_hw_exp` (Day ↔ Night switching thresholds)
   - `night.lock_ms` (Anti-flap hysteresis lock duration)
+  - `audio.mic_gain` (Microphone gain 0–7) and `talk.gain` / `talk.src` / `talk.channels` /
+    `talk.periods` / `talk.duplex` (speaker talkback; protocol-only, no sliders yet — use
+    `SET` from any TCP client, e.g. `nc <camera-ip> 8091`)
 - **Live Video Preview:** Embedded low-latency RTSP video stream powered by LibVLC, allowing you to see the immediate effect of ISP parameter adjustments.
 - **Live Kernel & ISP Log Feed:** Streams real-time diagnostic output and AE window calculations from the camera.
 

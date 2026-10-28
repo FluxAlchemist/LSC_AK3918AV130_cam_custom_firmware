@@ -40,7 +40,6 @@
 
 #define AE_TICK_US        66000 /* ~15Hz — matches anyka_ipc's GET_EXPOSURE tick rate */
 #define AE_WINDOW_TICKS       15 /* ~1s window (15 ticks @ ~66ms) for min/max/peak stats */
-#define AE_EXP_MAX        32767 /* exp_time_max ceiling (isp_pipeline_init default is a broken 2) */
 
 static volatile int g_ae_running;
 static pthread_t    g_ae_tid;
@@ -77,12 +76,28 @@ void ae_report_stats(int lum, uint32_t hw_exp, uint32_t hw_sgain, uint32_t hw_is
  * path, not correctness-critical control flow, so a mutex isn't worth the
  * complexity (matches this codebase's existing volatile-globals-no-mutex
  * convention for AE/night state). */
-/* Verified-working values from a live Camera Tuning tab session (2026-07-15)
- * -- confirmed stable on real hardware via the serial_console_dotnet app's
- * AE sliders, baked in as the new compile-time defaults for this deployment
- * (previously stable_range=hold_range=speed=10, exp_max=AE_EXP_MAX/32767). */
-static ae_tuning_t g_tuning = { .stable_range = 4, .hold_range = 4, .speed = 7,
-                                 .exp_max = 1039, .enabled = 1 };
+/*
+ * Exposure attr public section layout (pub = expo + 0x1c), from stock
+ * anyka_ipc (found by armSeb, issue #2): ak_vpss_wait_exp_stable() logs
+ * pub+0x00 as "exp_time_max" and pub+0x20 as "exp_step";
+ * ak_vpss_set_ae_attr() validates two exp_time words, then six gains
+ * (>=256), then exp_step:
+ *   pub[0] exp_time_max   (conf: 2284 = VTS @15fps)
+ *   pub[1] exp_time_min   (conf: 2)
+ *   pub[2..7] gains, pub[8] exp_step
+ *   pub[9] stable_range, pub[10] hold_range, pub[11] speed, pub[12] target lumi
+ *
+ * Earlier builds wrote exp_max into pub[1] — i.e. they raised the exposure
+ * FLOOR to 1039 lines (32767 before that), so bright scenes could never
+ * expose short enough: washed-out, flat, "hazy" images versus stock. The
+ * conf's pub[1]=2 is a sane 2-line minimum, not a broken max. Stock never calls
+ * ak_vpss_set_ae_attr() at all — it sends the conf's AE block as-is
+ * (isp_pipeline_init(), module 0x14) — so the defaults are now "no
+ * override". The dead-band/speed overrides were tuning around hunting that
+ * the bogus floor itself likely caused; they stay live-tunable if needed.
+ */
+static ae_tuning_t g_tuning = { .stable_range = 0, .hold_range = 0, .speed = 0,
+                                 .exp_max = 0, .enabled = 1 };
 
 void ae_get_tuning(ae_tuning_t *out) { *out = g_tuning; }
 
@@ -90,14 +105,20 @@ int ae_set_tuning(const ae_tuning_t *in)
 {
     g_tuning = *in;
 
+    /* Nothing overridden: leave the conf-loaded AE attr untouched (stock). */
+    if (g_tuning.exp_max <= 0 && g_tuning.stable_range <= 0 &&
+        g_tuning.hold_range <= 0 && g_tuning.speed <= 0)
+        return 0;
+
     static uint8_t expo[0x720];
     memset(expo, 0, sizeof(expo));
     if (isp_tunnel(ISP_INNER_GET_EXPOSURE, expo) != 0) return -1;
     uint32_t *pub = (uint32_t *)(expo + 0x1c);
-    pub[1]  = g_tuning.exp_max;
-    pub[9]  = g_tuning.stable_range;
-    pub[10] = g_tuning.hold_range;
-    pub[11] = g_tuning.speed;
+    /* pub[1] (exp_time_min) is never written, like stock. */
+    if (g_tuning.exp_max > 0)      pub[0]  = (uint32_t)g_tuning.exp_max;
+    if (g_tuning.stable_range > 0) pub[9]  = (uint32_t)g_tuning.stable_range;
+    if (g_tuning.hold_range > 0)   pub[10] = (uint32_t)g_tuning.hold_range;
+    if (g_tuning.speed > 0)        pub[11] = (uint32_t)g_tuning.speed;
     return isp_tunnel(ISP_INNER_SET_EXPOSURE, expo);
 }
 
@@ -127,8 +148,8 @@ int ae_init_isp_params(void)
     }
     uint32_t *priv = (uint32_t *)expo;
     uint32_t *pub  = (uint32_t *)(expo + 0x1c);
-    printf("[ae] init: priv[exp=%u type=%u sgain=%u] pub[emax=%u sgain_max=%u]\n",
-           priv[1], priv[2], priv[3], pub[1], pub[3]);
+    printf("[ae] init: priv[exp=%u type=%u sgain=%u] pub[emax=%u emin=%u]\n",
+           priv[1], priv[2], priv[3], pub[0], pub[1]);
     /* pub[8..12] = exp_step, exp_stable_range, exp_hold_range, exp_speed,
      * anti_flicker_target_lumi. Never touched before
      * now — log the raw sensor_isp.conf defaults so we know what we're
@@ -137,41 +158,11 @@ int ae_init_isp_params(void)
            "anti_flicker_lumi=%u] (raw defaults from sensor_isp.conf)\n",
            pub[8], pub[9], pub[10], pub[11], pub[12]);
 
-    /* Only fix exp_time_max (pub[1], was a broken 2 from isp_pipeline_init).
-     * Leave sensor_gain_max/isp_gain_max/dgain_max (pub[3]/pub[5]/pub[7]) and
-     * all of priv[] completely untouched — anyka_ipc's own ae_dump captures
-     * show its single startup SET_EXPOSURE call writes these back COMPLETELY
-     * UNCHANGED (pub[emax=2 smax=1.0x imax=1.5x] for the entire session) and
-     * still reaches hw_exp=1442 with smooth convergence. An earlier attempt
-     * widened sensor_gain_max to 4096 (16x) and isp_gain_max to 512 (2x)
-     * thinking the defaults were a bug that capped indoor brightness — but
-     * that extra gain headroom (never present in stock anyka_ipc) is the
-     * likely cause of the "hand in front of lens" flicker: a sudden
-     * brightness step lets the on-chip AE swing into high gain and hunt
-     * before settling, an excursion the tighter stock ceiling never allows.
-     * That was NOT sufficient — the on-chip AE still bistably flip-flops
-     * between exactly two hw_exp values (e.g. 256 <-> 4815) at ~3-5Hz on a
-     * high-contrast scene (bright window + dim room), even with the gain
-     * ceiling back to stock. That's a dead-band/hysteresis problem in the
-     * AE algorithm's own decision logic, not a gain-headroom problem: the
-     * algorithm keeps re-deciding between two operating points instead of
-     * settling once within tolerance. Widen exp_stable_range (dead-band)
-     * and exp_hold_range, and reduce exp_speed (convergence aggressiveness)
-     * so the on-chip algorithm settles instead of re-triggering every tick.
-     * First attempt (stable_range=hold_range=25, speed=10) confirmed the
-     * driver accepts these writes (readback matched) and killed the
-     * sustained bistable hunting — but overshot: with a dead-band that wide,
-     * lum=29 (near the exposure floor, hw_exp=256) already fell within
-     * tolerance of the target and the algorithm never bothered climbing
-     * further, so it stayed pinned at the floor the whole session — visibly
-     * darker than anyka_ipc's ~47-50 lum target. Narrowing the dead-band
-     * back down while keeping exp_speed slow (that seemed to be doing the
-     * real work suppressing the limit-cycle, not the dead-band width alone)
-     * to find a point that both reaches the real target AND doesn't hunt.
-     *
-     * These are now live-tunable via control.c (see ae_get_tuning()/
-     * ae_set_tuning() above) instead of requiring a recompile to iterate —
-     * g_tuning's compile-time defaults below are just the starting point. */
+    /* Apply any live overrides (control.c, see ae_set_tuning()). With the
+     * default all-zero tuning this is a no-op and the conf-loaded AE attr is
+     * left exactly as stock leaves it. Never widen the gain ceilings
+     * (pub[3]/[5]/[7]): extra headroom stock doesn't have made the on-chip AE
+     * swing into high gain and hunt on sudden brightness steps. */
     if (ae_set_tuning(&g_tuning) != 0) {
         fprintf(stderr, "[ae] set_exposure_attr failed\n");
         return -1;
@@ -182,8 +173,8 @@ int ae_init_isp_params(void)
     memset(expo, 0, sizeof(expo));
     if (isp_tunnel(ISP_INNER_GET_EXPOSURE, expo) == 0) {
         uint32_t *pub2 = (uint32_t *)(expo + 0x1c);
-        printf("[ae] readback: pub[emax=%u step=%u stable_range=%u hold_range=%u speed=%u]\n",
-               pub2[1], pub2[8], pub2[9], pub2[10], pub2[11]);
+        printf("[ae] readback: pub[emax=%u emin=%u step=%u stable_range=%u hold_range=%u speed=%u]\n",
+               pub2[0], pub2[1], pub2[8], pub2[9], pub2[10], pub2[11]);
     }
 
     /* Manual WB — fixes blue cast. Day gains; night.c switches to neutral
@@ -191,17 +182,14 @@ int ae_init_isp_params(void)
     if (isp_set_wb_manual(460, 256, 504) == 0)
         printf("[ae] SET_WB OK\n");
 
-    /* Frame timing — tells ISP AE the sensor's VTS (2284 lines per frame).
-     * This is the DAY config; night.c reconfigures to {10fps, vts=3426}
-     * when it engages night mode (Ghidra + isp_hook-confirmed values from
-     * stock anyka_ipc). */
-    uint32_t frame_rate[4] = {15, 2284, 8, 15};
-    if (isp_tunnel(ISP_INNER_SET_FRAME_RATE, frame_rate) == 0)
-        printf("[ae] SET_FRAME_RATE OK (15fps, vts=2284)\n");
-
-    uint32_t fps[4] = {15, 0, 0, 15};
-    if (isp_tunnel(ISP_INNER_SET_SENSOR_FPS, fps) == 0)
-        printf("[ae] SET_SENSOR_FPS OK\n");
+    /* Frame timing — the full 24-byte FRAME_RATE struct from the conf's AE
+     * block was already sent by isp_pipeline_init() (stock isp_set_attr,
+     * module 0x14). The old hardcoded uint32_t[4] {15,2284,8,15} sent here
+     * was 8 bytes short of that struct, so the driver read stack garbage for
+     * the low-light max_exp_time / switch-back gain. Only the sensor fps
+     * remains, taken from that same conf struct like stock init_fps_info(). */
+    if (isp_apply_conf_sensor_fps() == 0)
+        printf("[ae] SET_SENSOR_FPS OK (%u fps from sensor_isp.conf)\n", isp_conf_fps());
 
     /* AWB_EX — correct 5124-byte payload from sensor_isp.conf.
      * Previous 16/256-byte buffers caused EFAULT; kernel reads 0x1404 bytes. */

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 /* Load the GC20C3 sensor I2C register table from /tmp/sensor_isp.conf and
  * program it into the sensor via ioctl on /dev/v4l-subdev0. */
 int isp_load_sensor_conf(void);
@@ -17,6 +19,17 @@ int isp_pipeline_init(void);
  * sending anything) if the second subfile isn't present or doesn't
  * validate as mode=1 — never sends unverified data. */
 int isp_pipeline_init_night(void);
+
+/* FRAME_RATE struct (6 x u32, 24 bytes) of the AE block (module 0x14,
+ * +0x724) last sent by isp_pipeline_init()/isp_pipeline_init_night():
+ * {high_light_fps, high_light_max_exp_time, to_low_light_gain,
+ *  low_light_fps,  low_light_max_exp_time,  to_high_light_gain}.
+ * isp_conf_fps() returns its first field (0 if no subfile loaded yet). */
+uint32_t isp_conf_fps(void);
+
+/* Program the sensor fps from that conf struct, like stock anyka_ipc's
+ * init_fps_info() does right after loading the AE block. */
+int isp_apply_conf_sensor_fps(void);
 
 /* Re-send the AWB_EX sub-payload (5124 bytes at module-0x13 block offset +0x7e4)
  * from sensor_isp.conf. Needed in ae_setup() because 256-byte stub buffers

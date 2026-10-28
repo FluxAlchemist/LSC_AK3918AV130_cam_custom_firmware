@@ -63,3 +63,6 @@ obj/
 # OS Specific
 .DS_Store
 Thumbs.db
+
+# Private
+private/

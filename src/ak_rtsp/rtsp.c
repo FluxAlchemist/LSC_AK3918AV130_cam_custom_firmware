@@ -21,6 +21,7 @@
 #include "ak_ioctls.h"
 #include "audio.h"
 #include "rtsp.h"
+#include "ak_time.h"
 
 /* -------------------------------------------------------------------------
  * Client connection context conforming to SmolRTSP_Controller interface
@@ -56,6 +57,14 @@ typedef struct {
     /* time(NULL) value of the next scheduled RTCP Sender Report — see
      * send_rtcp_reports() below. 0 means "not yet scheduled". */
     time_t next_rtcp_sr_sec;
+
+    /* ONVIF audio backchannel (streamid=2, client -> camera speaker). Only
+     * offered when the client sends "Require: www.onvif.org/ver20/backchannel"
+     * with DESCRIBE (go2rtc does), so plain players (VLC, ffplay) see exactly
+     * the same SDP as before. */
+    bool backchannel_offered;
+    int  bc_channel;   /* TCP interleaved RTP channel, -1 if none */
+    int  bc_udp_fd;    /* UDP receive socket, -1 if none */
 } Client;
 
 declImpl(SmolRTSP_Controller, Client);
@@ -74,6 +83,7 @@ static void Client_drop(VSelf) {
         VTABLE(SmolRTSP_RtpTransport, SmolRTSP_Droppable).drop(self->audio_rtp_transport);
     if (self->audio_rtp_udp_fd >= 0) close(self->audio_rtp_udp_fd);
     if (self->audio_rtcp_udp_fd >= 0) close(self->audio_rtcp_udp_fd);
+    if (self->bc_udp_fd >= 0) close(self->bc_udp_fd);
 }
 
 impl(SmolRTSP_Droppable, Client);
@@ -185,6 +195,104 @@ static int setup_audio_transport(Client *self, SmolRTSP_Context *ctx, const Smol
                                 &self->audio_rtp_udp_fd, &self->audio_rtcp_udp_fd);
 }
 
+/* -------------------------------------------------------------------------
+ * Audio backchannel (talkback) — ONVIF Streaming Spec §5.3, as used by
+ * go2rtc (and through it Home Assistant / Frigate two-way audio). Based on
+ * armSeb's hardware-tested patch in issue #2.
+ * ------------------------------------------------------------------------- */
+#define BACKCHANNEL_REQUIRE  "www.onvif.org/ver20/backchannel"
+
+/* Substring search over an untrusted header value without copying it to the
+ * stack (CharSlice99_alloca_c_str on a client-controlled length is the
+ * unbounded-alloca pattern SmolRTSP upstream fixed in #58/#59). */
+static bool slice_contains(CharSlice99 hay, const char *needle) {
+    size_t n = strlen(needle);
+    for (size_t i = 0; i + n <= hay.len; i++)
+        if (memcmp(hay.ptr + i, needle, n) == 0) return true;
+    return false;
+}
+
+/* The camera RECEIVES on this track, so unlike setup_rtp_transport() no
+ * RtpTransport is created: TCP just records the interleaved channel the
+ * client will send on; UDP opens a local socket and reports it as
+ * server_port. Does not touch the video/audio transport fields. */
+static int setup_backchannel_transport(Client *self, SmolRTSP_Context *ctx,
+                                       const SmolRTSP_Request *req) {
+    CharSlice99 transport_val;
+    if (!SmolRTSP_HeaderMap_find(&req->header_map, SMOLRTSP_HEADER_TRANSPORT, &transport_val)) {
+        smolrtsp_respond(ctx, SMOLRTSP_STATUS_BAD_REQUEST, "Transport not present");
+        return -1;
+    }
+    SmolRTSP_TransportConfig config;
+    if (smolrtsp_parse_transport(&config, transport_val) == -1) {
+        smolrtsp_respond(ctx, SMOLRTSP_STATUS_BAD_REQUEST, "Malformed Transport");
+        return -1;
+    }
+
+    if (config.lower == SmolRTSP_LowerTransport_TCP) {
+        ifLet(config.interleaved, SmolRTSP_ChannelPair_Some, interleaved) {
+            self->bc_channel = interleaved->rtp_channel;
+            printf("[talk] backchannel: TCP interleaved RTP ch %d\n", self->bc_channel);
+            smolrtsp_header(ctx, SMOLRTSP_HEADER_TRANSPORT,
+                "RTP/AVP/TCP;unicast;interleaved=%d-%d",
+                (int)interleaved->rtp_channel, (int)interleaved->rtcp_channel);
+            return 0;
+        }
+        smolrtsp_respond(ctx, SMOLRTSP_STATUS_BAD_REQUEST, "interleaved not found");
+        return -1;
+    }
+
+    ifLet(config.client_port, SmolRTSP_PortPair_Some, client_port) {
+        if (self->bc_udp_fd >= 0) {               /* repeated SETUP: no leak */
+            close(self->bc_udp_fd);
+            self->bc_udp_fd = -1;
+        }
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family      = AF_INET;
+        sa.sin_addr.s_addr = INADDR_ANY;
+        sa.sin_port        = 0;
+        socklen_t sl = sizeof(sa);
+        if (fd < 0 || bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
+            getsockname(fd, (struct sockaddr *)&sa, &sl) < 0) {
+            perror("[talk] backchannel UDP socket");
+            if (fd >= 0) close(fd);
+            smolrtsp_respond_internal_error(ctx);
+            return -1;
+        }
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+        self->bc_udp_fd = fd;
+        uint16_t port = ntohs(sa.sin_port);
+        printf("[talk] backchannel: UDP local port %u\n", port);
+        smolrtsp_header(ctx, SMOLRTSP_HEADER_TRANSPORT,
+            "RTP/AVP/UDP;unicast;client_port=%u-%u;server_port=%u-%u",
+            client_port->rtp_port, client_port->rtcp_port, port, port + 1);
+        return 0;
+    }
+    smolrtsp_respond(ctx, SMOLRTSP_STATUS_BAD_REQUEST, "client_port not found");
+    return -1;
+}
+
+/* Strips the RTP header (RFC 3550: CSRCs, extension, padding) and queues the
+ * G.711 payload for the speaker. */
+static void handle_backchannel_rtp(const uint8_t *pkt, size_t len) {
+    if (len < 12 || (pkt[0] >> 6) != 2) return;
+    size_t hdr = 12 + 4u * (pkt[0] & 0x0f);
+    if (pkt[0] & 0x10) {                       /* header extension */
+        if (len < hdr + 4) return;
+        hdr += 4 + 4u * (((size_t)pkt[hdr + 2] << 8) | pkt[hdr + 3]);
+    }
+    if (len <= hdr) return;
+    size_t payload_len = len - hdr;
+    if (pkt[0] & 0x20) {                       /* padding */
+        uint8_t pad = pkt[len - 1];
+        if (pad >= payload_len) return;
+        payload_len -= pad;
+    }
+    audio_talk_push_g711(pkt + hdr, payload_len, pkt[1] & 0x7f);
+}
+
 static void Client_options(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *req) {
     VSELF(Client);
     (void)self; (void)req;
@@ -194,8 +302,12 @@ static void Client_options(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request 
 
 static void Client_describe(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *req) {
     VSELF(Client);
-    (void)self; (void)req;
-    char sdp_buf[768];
+    char sdp_buf[1024];
+
+    CharSlice99 require_val;
+    self->backchannel_offered =
+        SmolRTSP_HeaderMap_find(&req->header_map, CharSlice99_from_str("Require"), &require_val) &&
+        slice_contains(require_val, BACKCHANNEL_REQUIRE);
     /* Audio track uses payload type 97 with L16 (linear PCM): anyka_ipc's own
      * capture stream is raw 8kHz/mono/16-bit, not G.711, so RFC 3551 L16
      * needs no fmtp at all. PT 97 (dynamic) matches the convention anyka_ipc's
@@ -215,8 +327,23 @@ static void Client_describe(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request
         "c=IN IP4 0.0.0.0\r\n"
         "a=rtpmap:97 L16/%d/%d\r\n"
         "a=control:streamid=1\r\n",
-        (unsigned long long)time(NULL), (unsigned long long)time(NULL),
+        (unsigned long long)ak_real_sec(), (unsigned long long)ak_real_sec(),
         AUDIO_SAMPLE_RATE, AUDIO_CHANNELS);
+
+    /* "sendonly" from the camera's SDP for the backchannel, as in the ONVIF
+     * Streaming Specification examples. PCMA first: it's what go2rtc
+     * transcodes WebRTC/HA talk audio to by default. */
+    if (self->backchannel_offered) {
+        size_t used = strlen(sdp_buf);
+        snprintf(sdp_buf + used, sizeof(sdp_buf) - used,
+            "m=audio 0 RTP/AVP 8 0\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=rtpmap:8 PCMA/8000\r\n"
+            "a=rtpmap:0 PCMU/8000\r\n"
+            "a=control:streamid=2\r\n"
+            "a=sendonly\r\n");
+        printf("[talk] backchannel offered in SDP\n");
+    }
 
     smolrtsp_header(ctx, SMOLRTSP_HEADER_CONTENT_TYPE, "application/sdp");
     smolrtsp_body(ctx, CharSlice99_from_str(sdp_buf));
@@ -231,8 +358,15 @@ static void Client_setup(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *r
      * (clients build the SETUP URI as <base>/<control-value>). */
     const char *uri = CharSlice99_alloca_c_str(req->start_line.uri);
     bool is_audio = strstr(uri, "streamid=1") != NULL;
+    bool is_backchannel = strstr(uri, "streamid=2") != NULL;
 
-    if (is_audio) {
+    if (is_backchannel) {
+        if (!self->backchannel_offered) {
+            smolrtsp_respond(ctx, SMOLRTSP_STATUS_NOT_FOUND, "No backchannel");
+            return;
+        }
+        if (setup_backchannel_transport(self, ctx, req) < 0) return;
+    } else if (is_audio) {
         if (setup_audio_transport(self, ctx, req) < 0) return;
     } else {
         if (setup_video_transport(self, ctx, req) < 0) return;
@@ -294,9 +428,11 @@ impl(SmolRTSP_Controller, Client);
  * SmolRTSP_NalTransport_send_packet for FU-A fragmentation if needed.
  * Timestamps: VENC gives milliseconds → multiply by 90 for 90 kHz RTP clock.
  * ------------------------------------------------------------------------- */
-static void send_frame_nalus(Client *client, uint8_t *data, size_t len,
-                              uint32_t timestamp)
+/* Returns -1 if any packet failed to send, 0 otherwise. */
+static int send_frame_nalus(Client *client, uint8_t *data, size_t len,
+                             uint32_t timestamp)
 {
+    int    ret = 0;
     size_t i = 0;
     while (i + 3 < len) {
         size_t start_code_len = 0;
@@ -331,14 +467,17 @@ static void send_frame_nalus(Client *client, uint8_t *data, size_t len,
                 if (SmolRTSP_NalTransport_send_packet(
                         client->nal_transport,
                         SmolRTSP_RtpTimestamp_Raw(timestamp),
-                        is_vcl, nalu) == -1)
+                        is_vcl, nalu) == -1) {
                     perror("send RTP/NAL");
+                    ret = -1;
+                }
             }
             i = next_nalu_start;
         } else {
             i++;
         }
     }
+    return ret;
 }
 
 /* Drain any frames queued in the VENC ring without sending them.
@@ -424,10 +563,19 @@ static int send_video_frame(Client *client)
         bitrate_window_frames   = 0;
     }
 
-    send_frame_nalus(client, (uint8_t *)data, req.len, rtp_ts);
+    int send_ret = send_frame_nalus(client, (uint8_t *)data, req.len, rtp_ts);
 
     if (ioctl(g_chn0_fd, VENC_IOCTL_RELEASE_STREAM, &req) < 0) {
         perror("VENC_IOCTL_RELEASE_STREAM");
+        return -1;
+    }
+    /* Over TCP a failed write means the send timed out (client stalled) or
+     * the peer is gone — and a timed-out write may have been partial, which
+     * desyncs the '$'-interleaved framing for the rest of the session.
+     * Drop the client rather than keep feeding it a corrupted stream. Over
+     * UDP a lost packet is just a lost packet; carry on. */
+    if (send_ret < 0 && client->is_tcp) {
+        fprintf(stderr, "[ak_rtsp] TCP send failed, dropping client\n");
         return -1;
     }
     return 0;
@@ -455,14 +603,15 @@ static int send_video_frame(Client *client)
  * L16 payload must be network (big-endian) byte order; our samples are
  * native (little-endian on ARM), so each sample is byte-swapped before
  * sending. */
-static void send_audio_frame(Client *client)
+/* Returns 1 if a period was sent, 0 if there was nothing to send. */
+static int send_audio_frame(Client *client)
 {
-    if (!client->audio_rtp_transport) return;
+    if (!client->audio_rtp_transport) return 0;
 
     static int16_t pcm[AUDIO_PERIOD_SAMPLES];
     size_t n_samples = 0;
     int got = audio_get_frame(pcm, AUDIO_PERIOD_SAMPLES, &n_samples);
-    if (got <= 0) return; /* 0 = nothing new yet, -1 = audio not running */
+    if (got <= 0) return 0; /* 0 = nothing new yet, -1 = audio not running */
 
     static uint16_t net_pcm[AUDIO_PERIOD_SAMPLES];
     for (size_t i = 0; i < n_samples; i++)
@@ -482,6 +631,7 @@ static void send_audio_frame(Client *client)
         perror("send RTP/audio");
 
     audio_rtp_ts += (uint32_t)n_samples;
+    return 1;
 }
 
 /* -------------------------------------------------------------------------
@@ -506,11 +656,11 @@ static void send_audio_frame(Client *client)
 static void send_one_rtcp_sr(SmolRTSP_RtpTransport *transport, int rtcp_fd) {
     if (!transport || rtcp_fd < 0) return;
 
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    uint32_t rt_sec = 0, rt_nsec = 0;
+    ak_clock_get(CLOCK_REALTIME, &rt_sec, &rt_nsec);   /* see ak_time.h */
     /* Unix epoch (1970) -> NTP epoch (1900): RFC 3550 §4. */
-    uint32_t ntp_sec  = (uint32_t)ts.tv_sec + 2208988800u;
-    uint32_t ntp_frac = (uint32_t)(((uint64_t)ts.tv_nsec << 32) / 1000000000ull);
+    uint32_t ntp_sec  = rt_sec + 2208988800u;
+    uint32_t ntp_frac = (uint32_t)(((uint64_t)rt_nsec << 32) / 1000000000ull);
 
     SmolRTSP_RtcpSr sr = {
         .padding     = false,
@@ -532,7 +682,7 @@ static void send_one_rtcp_sr(SmolRTSP_RtpTransport *transport, int rtcp_fd) {
  * RTCP_SR_INTERVAL_SEC seconds. Called once per client-loop iteration —
  * cheap to call every time since it no-ops between intervals. */
 static void send_rtcp_reports(Client *client) {
-    time_t now = time(NULL);
+    time_t now = (time_t)ak_real_sec();
     if (now < client->next_rtcp_sr_sec) return;
     client->next_rtcp_sr_sec = now + RTCP_SR_INTERVAL_SEC;
 
@@ -543,15 +693,30 @@ static void send_rtcp_reports(Client *client) {
 /* -------------------------------------------------------------------------
  * Client connection loop
  *
- * Sets client socket non-blocking and uses poll() with:
+ * Uses poll() with:
  *   timeout = 0   when is_playing (check for commands, then immediately send)
  *   timeout = 5000 ms when idle (block until a request arrives)
+ *
+ * The socket stays BLOCKING (it used to be O_NONBLOCK). SmolRTSP's TCP
+ * transport issues one plain write() per interleaved RTP packet and has no
+ * retry: on a non-blocking socket, a large I-frame (~134 KB) over WiFi
+ * filled the send buffer, so packets were silently dropped (EAGAIN — the
+ * client sees smearing/blocking until the next I-frame) or, worse, written
+ * partially, which desyncs the '$' framing for the rest of the session.
+ * Blocking writes with SO_SNDTIMEO give backpressure instead, and a client
+ * that stalls for longer than the timeout is dropped (send_video_frame).
+ * recv() is only ever called after poll() reports POLLIN, so blocking reads
+ * never stall the loop. UDP clients are unaffected (separate sockets).
  * ------------------------------------------------------------------------- */
+#define CLIENT_SEND_TIMEOUT_SEC 3
+
 void handle_client(int client_fd, struct sockaddr_storage *client_addr,
                    socklen_t addr_len)
 {
     int flags = fcntl(client_fd, F_GETFL, 0);
-    fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
+    fcntl(client_fd, F_SETFL, flags & ~O_NONBLOCK);
+    struct timeval snd_timeout = { CLIENT_SEND_TIMEOUT_SEC, 0 };
+    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &snd_timeout, sizeof(snd_timeout));
 
     Client client;
     memset(&client, 0, sizeof(client));
@@ -562,6 +727,8 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
     client.rtcp_udp_fd = -1;
     client.audio_rtp_udp_fd = -1;
     client.audio_rtcp_udp_fd = -1;
+    client.bc_channel = -1;
+    client.bc_udp_fd = -1;
 
     SmolRTSP_Controller controller = DYN(Client, SmolRTSP_Controller, &client);
     SmolRTSP_Writer writer = smolrtsp_fd_writer(&client_fd);
@@ -572,10 +739,18 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
     printf("[ak_rtsp] Client connected\n");
 
     while (client_fd >= 0) {
-        struct pollfd pfd;
-        pfd.fd = client_fd;
-        pfd.events = POLLIN;
-        int poll_ret = poll(&pfd, 1, client.is_playing ? 0 : 5000);
+        struct pollfd pfds[2];
+        pfds[0].fd      = client_fd;
+        pfds[0].events  = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd      = client.bc_udp_fd;     /* -1 is ignored by poll() */
+        pfds[1].events  = POLLIN;
+        pfds[1].revents = 0;
+        /* Playing without a video track (e.g. a backchannel-only talk
+         * session): nothing paces the loop, so wait a little instead of
+         * spinning. */
+        int timeout = !client.is_playing ? 5000 : (client.nal_transport ? 0 : 10);
+        int poll_ret = poll(pfds, 2, timeout);
 
         if (poll_ret < 0) {
             if (errno == EINTR) continue;
@@ -583,10 +758,21 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
             break;
         }
 
-        if (poll_ret > 0) {
+        if (poll_ret > 0 && (pfds[1].revents & POLLIN)) {
+            uint8_t pkt[2048];
+            ssize_t m;
+            while ((m = recv(client.bc_udp_fd, pkt, sizeof(pkt), 0)) > 0)
+                handle_backchannel_rtp(pkt, (size_t)m);
+        }
+
+        if (poll_ret > 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
+            if (buf_len >= sizeof(buf) - 1) {
+                printf("[ak_rtsp] Request buffer full (%zu bytes), discarding\n", buf_len);
+                buf_len = 0;
+            }
             ssize_t n = recv(client_fd, buf + buf_len, sizeof(buf) - buf_len - 1, 0);
             if (n < 0) {
-                if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                     perror("recv"); break;
                 }
             } else if (n == 0) {
@@ -596,49 +782,82 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
                 buf_len += n;
                 buf[buf_len] = '\0';
 
-                SmolRTSP_Request req = SmolRTSP_Request_uninit();
-                CharSlice99 input = CharSlice99_new(buf, buf_len);
-                SmolRTSP_ParseResult res = SmolRTSP_Request_parse(&req, input);
-
-                bool should_consume = false;
-                size_t bytes_to_consume = 0;
-
-                match(res) {
-                    of(SmolRTSP_ParseResult_Success, status) {
-                        match(*status) {
-                            of(SmolRTSP_ParseStatus_Complete, offset) {
-                                should_consume = true;
-                                bytes_to_consume = *offset;
-                            }
-                            otherwise {}
-                        }
-                    }
-                    of(SmolRTSP_ParseResult_Failure, err) {
-                        (void)err;
-                        printf("[ak_rtsp] Request parse failed (%zu bytes buffered)\n",
-                               buf_len);
+                /* RTSP-interleaved binary frames ('$' ch len16 data): the
+                 * backchannel audio, plus the RTCP receiver reports every
+                 * TCP client sends. Consume them before handing text to the
+                 * RTSP parser, which used to choke on them and discard the
+                 * whole buffer — including any real request queued behind
+                 * them (a lost TEARDOWN/keep-alive). */
+                while (buf_len >= 4 && buf[0] == '$') {
+                    size_t flen = ((size_t)(uint8_t)buf[2] << 8) | (uint8_t)buf[3];
+                    if (4 + flen > sizeof(buf) - 1) {      /* can never fit: resync */
+                        printf("[ak_rtsp] oversized interleaved frame (%zu), discarding\n", flen);
                         buf_len = 0;
+                        break;
                     }
+                    if (buf_len < 4 + flen) break;            /* wait for the rest */
+                    if ((int)(uint8_t)buf[1] == client.bc_channel)
+                        handle_backchannel_rtp((const uint8_t *)buf + 4, flen);
+                    memmove(buf, buf + 4 + flen, buf_len - 4 - flen);
+                    buf_len -= 4 + flen;
+                    buf[buf_len] = '\0';
                 }
 
-                if (should_consume) {
-                    smolrtsp_dispatch(writer, controller, &req);
-                    if (bytes_to_consume < buf_len) {
-                        memmove(buf, buf + bytes_to_consume, buf_len - bytes_to_consume);
-                        buf_len -= bytes_to_consume;
-                    } else {
-                        buf_len = 0;
+                if (buf_len > 0 && buf[0] != '$') {
+                    SmolRTSP_Request req = SmolRTSP_Request_uninit();
+                    CharSlice99 input = CharSlice99_new(buf, buf_len);
+                    SmolRTSP_ParseResult res = SmolRTSP_Request_parse(&req, input);
+
+                    bool should_consume = false;
+                    size_t bytes_to_consume = 0;
+
+                    match(res) {
+                        of(SmolRTSP_ParseResult_Success, status) {
+                            match(*status) {
+                                of(SmolRTSP_ParseStatus_Complete, offset) {
+                                    should_consume = true;
+                                    bytes_to_consume = *offset;
+                                }
+                                otherwise {}
+                            }
+                        }
+                        of(SmolRTSP_ParseResult_Failure, err) {
+                            (void)err;
+                            printf("[ak_rtsp] Request parse failed (%zu bytes buffered)\n",
+                                   buf_len);
+                            buf_len = 0;
+                        }
+                    }
+
+                    if (should_consume) {
+                        smolrtsp_dispatch(writer, controller, &req);
+                        if (bytes_to_consume < buf_len) {
+                            memmove(buf, buf + bytes_to_consume, buf_len - bytes_to_consume);
+                            buf_len -= bytes_to_consume;
+                        } else {
+                            buf_len = 0;
+                        }
                     }
                 }
             }
         }
 
         if (client.is_playing) {
-            if (send_video_frame(&client) < 0) {
-                printf("[ak_rtsp] Error sending frame, closing\n");
-                break;
+            if (client.nal_transport) {
+                if (send_video_frame(&client) < 0) {
+                    printf("[ak_rtsp] Error sending frame, closing\n");
+                    break;
+                }
+            } else {
+                /* No video track SETUP: keep the VENC ring drained so it
+                 * doesn't wrap (send_frame_nalus() would dereference the
+                 * NULL transport). */
+                drain_venc_ring();
             }
-            send_audio_frame(&client); /* no-op until the audio track is SETUP */
+            /* Drain every queued audio period, not just one: a blocking
+             * I-frame write can take longer than one 32 ms period. */
+            while (send_audio_frame(&client) > 0)
+                ;
             send_rtcp_reports(&client); /* no-op for tracks not yet SETUP, or off-interval */
         }
     }

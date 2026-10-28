@@ -45,7 +45,20 @@ During early testing, the kernel log would continuously emit `Division by zero i
 - **Root Cause:** If stream capture (`vi_start_capture()` / `STREAMON`) begins before the AE module completes parameter initialization, the kernel ISP worker evaluates uninitialized frame timing denominators.
 - **The Fix:** In `src/ak_rtsp/isp.c`, moving `ae_init_isp_params()` to execute strictly **before** `vi_set_channel_attr()` and `vi_start_capture()` completely closes the race condition.
 
-### 2.2 VENC Rate Control Optimization
+### 2.2 Auto-Exposure Floor Bug (washed-out bright scenes)
+The AE attr's public section starts with `pub[0] = exp_time_max` and `pub[1] = exp_time_min`.
+Stock's own capture shows `{2284, 2}`: max = the 15 fps VTS, min = 2 lines. Earlier builds read
+it the other way round. They treated the `2` as a "broken exp_time_max" and overwrote `pub[1]`
+with 32767, later 1039, which actually raised the exposure **floor**. Bright scenes could never
+expose short enough, which produced the flat, hazy look versus stock. `ak_rtsp` now leaves the
+conf-loaded AE attr untouched (like stock). `ae.exp_max` and the dead-band/speed knobs are
+optional live overrides where `0` means "use the conf value". Credit: armSeb (issue #2).
+
+Related: the separately sent `SET_FRAME_RATE` used a 16-byte payload for what the driver reads
+as a 24-byte struct. It has been removed, because each `sensor_isp.conf` subfile's AE block
+already carries the full struct and is sent during pipeline init (day and night).
+
+### 2.3 VENC Rate Control Optimization
 Initial builds suffered from macroblocking during rapid motion. Reverse-engineering `anyka_ipc` revealed that the stock firmware uses **VBR+** mode instead of standard AVBR. Enabling VBR+ with adjusted QP bounds provides crisp 1080p video with low bitrates.
 
 ---
@@ -82,3 +95,33 @@ The camera features an electromechanical IR-cut filter switched via dual GPIO so
 - **Night Mode:** IR-cut filter disengaged + IR LED illuminator on.
 
 At boot, a two-click polarity reset pulse initializes the physical solenoid to a known state.
+
+On some units GPIO 70 (IR LED) is claimed by the `ak_leds` driver and can't be exported. In that
+case the illuminator is driven through `/sys/class/leds/irled/brightness` instead (issue #3), and
+a failed LED write is now logged rather than reported as success.
+
+---
+
+## 5. Two-Way Audio (Talkback)
+
+```
+[go2rtc / HA / Frigate] --RTSP backchannel (G.711 PCMA/PCMU, 8 kHz)--> [rtsp.c]
+        --> G.711 decode --> jitter ring (audio.c) --> /dev/pcmC0D0p --> speaker
+```
+
+- **Signalling:** when DESCRIBE carries `Require: www.onvif.org/ver20/backchannel`, the SDP
+  gets a third `m=audio` track (`streamid=2`, `a=sendonly`, PT 8/0). Both UDP and
+  TCP-interleaved transports are supported. Other clients see the same SDP as before.
+- **Why playback never worked before:** the PCM ioctls had been named from guesses. The real
+  names (AK3918AV100 SDK `ak_pcm.h`, see `ak_ioctls.h`) show that the "SET_MODE(0) crashes the
+  kernel" call was `RESUME` on a stream that had never been `PREPARE`d (0xE0, the same
+  "commit params" step that fixed capture). The talkback thread replays stock's captured
+  sequence: `SET_SOURCES(0)` → `PREPARE{8000 Hz, mono, 16-bit, 1024 B, n}` → `RESUME` →
+  `SET_RATE` → `SET_GAIN(4)` → `SET_SOURCES(4 = DAC)`.
+- **Behaviour:** the stream starts after 60 ms of buffered audio and is muted again after 1 s of
+  silence. While it plays, the microphone track is muted (half-duplex, to avoid echo) unless
+  `talk.duplex=1`.
+- **Tuning (control port 8091):** `talk.gain`, `talk.src`, `talk.channels` (berobloom's
+  working `aoplay` uses stereo), `talk.periods` (driver buffer depth; 4 × 64 ms by default),
+  `talk.duplex`, plus `audio.mic_gain` (0–7, stock 2) for the microphone. These apply at the next
+  talk activation.

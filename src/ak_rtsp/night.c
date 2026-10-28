@@ -9,6 +9,7 @@
 #include "ircut.h"
 #include "ae.h"
 #include "night.h"
+#include "ak_time.h"
 
 /* -------------------------------------------------------------------------
  * Auto day/night mode.
@@ -37,12 +38,14 @@
  * IR-cut solenoid + WB table +
  * AK_ISP_set_frame_rate({15,2284,8,15} day <-> {10,3426,8,10} night) all
  * change together.
+ *
+ * Frame rate / VTS are not hardcoded here any more: each subfile of
+ * sensor_isp.conf carries its own 24-byte FRAME_RATE struct in its AE block,
+ * which isp_pipeline_init()/isp_pipeline_init_night() send, exactly like
+ * stock's isp_set_attr(). The old {15,2284,8,15}/{10,3426,8,10} uint32_t[4]
+ * payloads were 8 bytes short of that struct (the driver read stack garbage
+ * for the rest) and came from one .2 unit; a 3215672.1 conf differs.
  * ------------------------------------------------------------------------- */
-
-#define DAY_FPS            15
-#define DAY_VTS          2284
-#define NIGHT_FPS          10
-#define NIGHT_VTS        3426
 
 /* hw_exp proxy thresholds — NEEDS CALIBRATION (see header comment above). */
 #define NIGHT_TRIGGER_HW_EXP   1800  /* day, hw_exp above this -> switch to night (approaching day VTS ceiling) */
@@ -73,37 +76,13 @@ int  night_is_night(void) { return g_is_night; }
 
 static long long now_ms(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-static void set_frame_rate(int fps, int vts)
-{
-    uint32_t frame_rate[4] = { (uint32_t)fps, (uint32_t)vts, 8, (uint32_t)fps };
-    isp_tunnel(ISP_INNER_SET_FRAME_RATE, frame_rate);
-    uint32_t sensor_fps[4] = { (uint32_t)fps, 0, 0, (uint32_t)fps };
-    isp_tunnel(ISP_INNER_SET_SENSOR_FPS, sensor_fps);
-
-    /* SET_FRAME_RATE appears to reset the exposure attr's dead-band/speed
-     * fields (exp_stable_range/exp_hold_range/exp_speed) back to their
-     * sensor_isp.conf hardware defaults (4/5/16) — the same narrow/fast
-     * values that caused the original bistable AE hunting before that fix.
-     * Symptom without this: AE hunts normally after a night<->day switch
-     * even though ae.c's tuning is unchanged, because the on-chip values
-     * were silently reverted underneath it. Re-apply whatever is currently
-     * configured (default or live-tuned via control.c) so it survives the
-     * frame-rate reconfiguration. */
-    ae_tuning_t t;
-    ae_get_tuning(&t);
-    ae_set_tuning(&t);
+    return ak_mono_ms();   /* libc clock_gettime is unreliable here, see ak_time.h */
 }
 
 static void switch_to_night(void)
 {
     printf("[night] hw_exp sustained high -> switching to NIGHT mode\n");
     ircut_switch(1);
-    set_frame_rate(NIGHT_FPS, NIGHT_VTS);
     /* Full night ISP calibration (2026-07-05) — replaces the old
      * isp_set_wb_manual(256,256,256)-only approach. That was a reasonable
      * guess before this was found, but it actively fights the real night
@@ -118,17 +97,16 @@ static void switch_to_night(void)
      * rather than risk sending garbage. */
     if (isp_pipeline_init_night() != 0) {
         fprintf(stderr, "[night] falling back: night ISP calibration unavailable, "
-                        "day calibration + IR-cut/frame-rate switch only\n");
+                        "day calibration + IR-cut switch only\n");
     } else {
+        isp_apply_conf_sensor_fps();   /* like stock init_fps_info() */
         isp_reset_picture_baselines();
     }
     /* The pipeline reload just re-sent module 0x14 (AE), which includes its
-     * own EXPOSURE sub-block — the exact same "reset the dead-band/exp_max
-     * fields back to sensor_isp.conf's raw defaults" risk set_frame_rate()'s
-     * own comment already documents for SET_FRAME_RATE, now happening AFTER
-     * that reapplication instead of before it. Re-apply once more so
-     * whatever AE tuning is currently configured survives the full reload,
-     * not just the frame-rate call. */
+     * own EXPOSURE sub-block — resetting the dead-band/exp_max fields back
+     * to sensor_isp.conf's raw values. Re-apply whatever AE tuning is
+     * currently overridden via control.c so it survives the full reload
+     * (a no-op with the default no-override tuning). */
     {
         ae_tuning_t t;
         ae_get_tuning(&t);
@@ -140,12 +118,12 @@ static void switch_to_day(void)
 {
     printf("[night] hw_exp sustained low -> switching to DAY mode\n");
     ircut_switch(0);
-    set_frame_rate(DAY_FPS, DAY_VTS);
     /* Restore the day ISP calibration (see switch_to_night()'s comment) —
      * replaces the old isp_set_wb_manual(460,256,504)-only restore. */
     if (isp_pipeline_init() != 0) {
         fprintf(stderr, "[night] day ISP calibration reload failed\n");
     } else {
+        isp_apply_conf_sensor_fps();   /* like stock init_fps_info() */
         isp_reset_picture_baselines();
     }
     /* See switch_to_night()'s matching comment — the reload can reset AE

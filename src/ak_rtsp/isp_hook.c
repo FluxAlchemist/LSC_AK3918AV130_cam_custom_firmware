@@ -586,8 +586,11 @@ int ioctl(int fd, unsigned int req, void *arg)
             w_str(f," type=");        w_u32(f,priv[2]);
             w_str(f," sgain=");       w_frac(f,priv[3],1024); w_str(f,"x");
             w_str(f," isp=");         w_frac(f,priv[4],256);  w_str(f,"x]");
-            w_str(f," pub[emin=");    w_u32(f,pub[0]);
-            w_str(f," emax=");        w_u32(f,pub[1]);
+            /* pub[0]=exp_time_max, pub[1]=exp_time_min — these were
+             * labeled the other way round until 2026-10; every stock capture
+             * read "emin=2284 emax=2", i.e. max=VTS, min=2 lines. */
+            w_str(f," pub[emax=");    w_u32(f,pub[0]);
+            w_str(f," emin=");        w_u32(f,pub[1]);
             w_str(f," smin=");        w_frac(f,pub[2],256); w_str(f,"x");
             w_str(f," smax=");        w_frac(f,pub[3],256); w_str(f,"x");
             w_str(f," imin=");        w_frac(f,pub[4],256); w_str(f,"x");

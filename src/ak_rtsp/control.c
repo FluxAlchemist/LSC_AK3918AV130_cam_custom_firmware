@@ -15,6 +15,7 @@
 #include "night.h"
 #include "isp.h"
 #include "control.h"
+#include "audio.h"
 
 #define CONTROL_PORT 8091
 
@@ -138,6 +139,16 @@ static void do_list(int fd)
     reply(fd, "isp.contrast=%d",          g_isp_contrast);
     reply(fd, "isp.brightness=%d",        g_isp_brightness);
     reply(fd, "isp.sharpness=%d",         g_isp_sharpness);
+    reply(fd, "audio.mic_gain=%d",        audio_get_mic_gain());
+    {
+        talk_cfg_t tc; audio_talk_get_cfg(&tc);
+        reply(fd, "talk.gain=%d",         tc.gain);
+        reply(fd, "talk.src=%d",          tc.src);
+        reply(fd, "talk.channels=%d",     tc.channels);
+        reply(fd, "talk.periods=%d",      tc.periods);
+        reply(fd, "talk.duplex=%d",       tc.duplex);
+        reply(fd, "talk.active=%d (read-only)", audio_talk_active());
+    }
     /* VENC QP is stock-matched ground truth but
      * not live-settable yet — no confirmed ioctl to update rc params on an
      * already-created encoder channel without a DEACTIVATE/CREATE_ENC
@@ -167,6 +178,17 @@ static void do_get(int fd, const char *param)
     else if (!strcmp(param, "isp.contrast"))          reply(fd, "isp.contrast=%d", g_isp_contrast);
     else if (!strcmp(param, "isp.brightness"))        reply(fd, "isp.brightness=%d", g_isp_brightness);
     else if (!strcmp(param, "isp.sharpness"))         reply(fd, "isp.sharpness=%d", g_isp_sharpness);
+    else if (!strcmp(param, "audio.mic_gain"))        reply(fd, "audio.mic_gain=%d", audio_get_mic_gain());
+    else if (!strncmp(param, "talk.", 5)) {
+        talk_cfg_t tc; audio_talk_get_cfg(&tc);
+        if      (!strcmp(param, "talk.gain"))         reply(fd, "talk.gain=%d", tc.gain);
+        else if (!strcmp(param, "talk.src"))          reply(fd, "talk.src=%d", tc.src);
+        else if (!strcmp(param, "talk.channels"))     reply(fd, "talk.channels=%d", tc.channels);
+        else if (!strcmp(param, "talk.periods"))      reply(fd, "talk.periods=%d", tc.periods);
+        else if (!strcmp(param, "talk.duplex"))       reply(fd, "talk.duplex=%d", tc.duplex);
+        else if (!strcmp(param, "talk.active"))       reply(fd, "talk.active=%d", audio_talk_active());
+        else                                          reply(fd, "ERR unknown param %s", param);
+    }
     else if (!strcmp(param, "venc.minqp"))            reply(fd, "venc.minqp=28 (read-only)");
     else if (!strcmp(param, "venc.maxqp"))            reply(fd, "venc.maxqp=43 (read-only)");
     else                                              reply(fd, "ERR unknown param %s", param);
@@ -246,6 +268,33 @@ static void do_set(int fd, const char *param, const char *value)
         if (isp_set_sharpness(v) != 0) { reply(fd, "ERR isp_set_sharpness failed"); return; }
         g_isp_sharpness = v;
         reply(fd, "OK isp.sharpness=%d", v);
+    } else if (!strcmp(param, "audio.mic_gain")) {
+        int v = atoi(value);
+        if (v < 0 || v > 7) { reply(fd, "ERR audio.mic_gain range [0,7]"); return; }
+        if (audio_set_mic_gain(v) != 0) { reply(fd, "ERR set mic gain failed"); return; }
+        reply(fd, "OK audio.mic_gain=%d", v);
+    } else if (!strcmp(param, "talk.gain") || !strcmp(param, "talk.src") ||
+               !strcmp(param, "talk.channels") || !strcmp(param, "talk.periods") ||
+               !strcmp(param, "talk.duplex")) {
+        talk_cfg_t tc; audio_talk_get_cfg(&tc);
+        int v = atoi(value);
+        if (!strcmp(param, "talk.gain")) {
+            if (v < 0 || v > 7) { reply(fd, "ERR talk.gain range [0,7]"); return; }
+            tc.gain = v;
+        } else if (!strcmp(param, "talk.src")) {
+            if (v < 0 || v > 7) { reply(fd, "ERR talk.src range [0,7] (4=DAC)"); return; }
+            tc.src = v;
+        } else if (!strcmp(param, "talk.channels")) {
+            if (v != 1 && v != 2) { reply(fd, "ERR talk.channels must be 1 or 2"); return; }
+            tc.channels = v;
+        } else if (!strcmp(param, "talk.periods")) {
+            if (v < 1 || v > 80) { reply(fd, "ERR talk.periods range [1,80]"); return; }
+            tc.periods = v;
+        } else {
+            tc.duplex = v ? 1 : 0;
+        }
+        audio_talk_set_cfg(&tc);
+        reply(fd, "OK %s=%d (applied at next talk activation)", param, v);
     } else if (!strcmp(param, "venc.minqp") || !strcmp(param, "venc.maxqp")) {
         reply(fd, "ERR %s is read-only in this version "
                   "(requires an encoder restart, not yet implemented)", param);

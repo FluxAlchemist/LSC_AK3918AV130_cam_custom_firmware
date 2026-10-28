@@ -5,7 +5,7 @@
 /* Mic capture via /dev/pcmC0D0c, built from ground-truth ioctl captures
  * of the stock firmware's own audio session (see the AUDIO_PERIOD_SAMPLES
  * comment below for the period-size correction that came out of that).
- * Capture only: no playback, no AEC/loopback.
+ * Plus speaker output (talkback, see the bottom of this file). No AEC.
  *
  * Runs its own background thread (matches ae.c's pattern) because
  * /dev/pcmC0D0c's read() blocks for a full period — calling it inline from
@@ -43,3 +43,32 @@ void audio_stop(void);
  * Returns 1 if a frame was copied, 0 if none is available yet, -1 if audio
  * isn't running. */
 int audio_get_frame(int16_t *buf, size_t max_samples, size_t *out_samples);
+
+/* Microphone (capture) gain, 0..7 — ioctl nr 0x30 is really SET_GAIN (see
+ * ak_ioctls.h "REAL NAMES"); the init sequence sets stock's 2. Applied
+ * immediately on the capture fd. */
+int  audio_get_mic_gain(void);
+int  audio_set_mic_gain(int gain);
+
+/* ---- Talkback (speaker output) -------------------------------------------
+ * Received backchannel audio is queued here and played through
+ * /dev/pcmC0D0p by a background thread that starts the stream (stock's
+ * PREPARE/RESUME sequence) when audio arrives and mutes it again after a
+ * second of silence. While it plays, the mic stream is muted (half-duplex)
+ * unless duplex is enabled. All fields are live-tunable via control.c and
+ * take effect at the next activation. */
+typedef struct {
+    int gain;      /* playback SET_GAIN value (stock 4) */
+    int src;       /* playback SET_SOURCES routing while talking (stock 4 = DAC) */
+    int channels;  /* 1 (stock) or 2 (berobloom's aoplay uses stereo) */
+    int periods;   /* PREPARE period count, 1..80; buffer depth = periods x 64 ms */
+    int duplex;    /* 0 = mute mic while the speaker plays (default), 1 = full duplex */
+} talk_cfg_t;
+
+void audio_talk_get_cfg(talk_cfg_t *out);
+void audio_talk_set_cfg(const talk_cfg_t *in);
+int  audio_talk_active(void);
+
+/* Queue a G.711 RTP payload (payload type 0 = PCMU, 8 = PCMA; 8 kHz mono).
+ * Thread-safe and non-blocking; drops the oldest audio if the queue is full. */
+void audio_talk_push_g711(const uint8_t *data, size_t len, int payload_type);

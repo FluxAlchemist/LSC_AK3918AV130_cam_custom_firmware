@@ -209,6 +209,11 @@ int main(int argc, char **argv)
 
     print_build_info();
     signal(SIGUSR1, sigusr1_handler);
+    /* A peer that disconnects while we're writing (RTSP-over-TCP client,
+     * the :8091 tuning app) would otherwise kill the whole process via
+     * SIGPIPE — taking down the encoder/ISP state with it. Let write()
+     * return EPIPE instead; every caller already handles a failed write. */
+    signal(SIGPIPE, SIG_IGN);
 
     venc_reset_stale_channel();
 
@@ -325,7 +330,13 @@ int main(int argc, char **argv)
             vi_grab_sub_frame(path);
         }
 
-        int p = poll(&pfd, 1, 0);
+        /* 10 ms, not 0: GET_STREAM on the O_NONBLOCK channel fd returns
+         * EAGAIN immediately, so a zero timeout made this loop spin a full
+         * CPU core whenever no client was connected — on a single 400 MHz
+         * ARM926 that also runs WiFi and the AE/night threads. One frame
+         * arrives every ~66 ms at 15 fps and the ring holds ~3 s, so a 10 ms
+         * wait loses nothing. */
+        int p = poll(&pfd, 1, 10);
         if (p < 0 && errno != EINTR) { perror("poll"); continue; }
         if (p <= 0) {
             drain_venc_ring();

@@ -101,8 +101,8 @@ static void *aec_loop(void *arg)
         fprintf(stderr, "[aec] AE_SUSPEND(1) failed (continuing anyway): %s\n", strerror(errno));
 
     /* Seed exp_time_max/target_lumi from the live struct (ae_init_isp_params()
-     * already fixed pub[1]=exp_time_max to a sane ceiling before this ever
-     * runs -- see main.c's call order). */
+     * leaves pub[0]=exp_time_max as the conf loaded it, or as overridden via
+     * ae.exp_max -- see main.c's call order). pub[1] is exp_time_min. */
     uint32_t exp_time_max   = 32767;
     uint32_t target_lumi    = AEC_FALLBACK_TARGET_LUMI;
     uint32_t current_exp    = AEC_EXP_TIME_MIN;
@@ -112,7 +112,7 @@ static void *aec_loop(void *arg)
         uint32_t *priv = (uint32_t *)expo;
         uint32_t *pub  = (uint32_t *)(expo + 0x1c);
         current_exp = priv[1];
-        if (pub[1] > 0)  exp_time_max = pub[1];
+        if (pub[0] > 0)  exp_time_max = pub[0];
         if (pub[12] > 0) target_lumi  = pub[12];
     }
     printf("[aec] target_lumi=%u exp_time_max=%u exp_time_min=%u starting_exp=%u\n",

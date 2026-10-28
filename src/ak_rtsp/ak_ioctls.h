@@ -616,3 +616,29 @@ struct akpcm_pars {
  * missing from our own capture sequence prior to §23 — a strong candidate
  * for (part of) the actual fix for capture's read() EPERM. */
 #define AKPCM_IOC_RESET_BUF     0x000050e3  /* _IO('P',0xe3) */
+
+/* REAL NAMES (2026-10). The AK3918AV100 SDK's ak_pcm.h (used by
+ * berobloom/LSC-1080p-Anyka-Decloud's aoplay.c, a working speaker player on
+ * this same board, and by armSeb's talkback patch in issue #2) names the
+ * same nr's — which finally explains every "best-guess" name above:
+ *   nr 0x10 "STATE"    = IOC_SET_SOURCES — mixer routing. Playback:
+ *                        MIXER_OUT_SEL bits 4=DAC, 2=LINEIN, 1=MIC; stock
+ *                        sets 0 (muted) before PREPARE and 4 (DAC) after.
+ *   nr 0x30 "PERIODS"  = IOC_SET_GAIN — capture: mic gain 0..7 (stock 2);
+ *                        playback: output gain (stock 4, later 3).
+ *   nr 0x81 "CAPS"     = speaker/amp enable state (stock only reads it: 1).
+ *   nr 0xe0 "GET_PARS" = IOC_PREPARE — commit hw params, allocate the ring.
+ *   nr 0xe1 "SET_MODE" = IOC_RESUME — start the stream.
+ * So the long-standing playback "SET_MODE(0) crashes the kernel"
+ * (__memzero on a NULL 16 KB buffer) was RESUME on a stream that had never
+ * been PREPAREd — the exact same missing step that blocked capture until
+ * §27. Stock's playback sequence (path-tagged isp_hook capture) is:
+ *   SET_SOURCES(0), PREPARE{0,8000,1,16,1024,16,0}, RESUME, SET_RATE(8000),
+ *   SET_GAIN(4), SET_SOURCES(4), then write() in 512-byte chunks.
+ * Direction-bit caveat: this driver's dispatch compares the FULL request
+ * code (§27), and stock uses 0x8004xxxx to set / 0x4004xxxx to read — the
+ * opposite of the SDK's _IOW macros. Always replay stock's codes. */
+#define AKPCM_IOC_SET_SOURCES   AKPCM_IOC_SET_STATE
+#define AKPCM_IOC_SET_GAIN      AKPCM_IOC_SET_PERIODS
+#define AKPCM_IOC_PREPARE       AKPCM_IOC_GET_PARS
+#define AKPCM_IOC_RESUME        AKPCM_IOC_SET_MODE

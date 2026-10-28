@@ -130,6 +130,11 @@ static const int g_isp_single_cmd[24] = {
  * is left immediately after the 24th module (i.e. at the sensor-register
  * section's own [u16 0x1c][u16 len] header) so a caller can keep parsing
  * from there (e.g. to locate a subsequent subfile). */
+/* Last FRAME_RATE struct sent from the conf (see isp.h). */
+static uint32_t g_conf_frame_rate[6];
+
+uint32_t isp_conf_fps(void) { return g_conf_frame_rate[0]; }
+
 static int isp_send_modules(FILE *f, const char *log_prefix)
 {
     int ret = 0;
@@ -181,9 +186,18 @@ static int isp_send_modules(FILE *f, const char *log_prefix)
             ISP_SEND(ISP_INNER_AWB_EX,    0x7e4);
             ISP_SEND(ISP_INNER_AWB_CALIB, 0x1be8);
             break;
-        case 0x14: /* AE: EXPOSURE@+4, FRAME_RATE@+0x724 */
+        case 0x14: /* AE: EXPOSURE@+4, FRAME_RATE@+0x724 (24 bytes) */
             ISP_SEND(ISP_INNER_EXPOSURE,   4);
             ISP_SEND(ISP_INNER_FRAME_RATE, 0x724);
+            if (block_size >= 0x724 + sizeof(g_conf_frame_rate)) {
+                memcpy(g_conf_frame_rate, block + 0x724, sizeof(g_conf_frame_rate));
+                printf("[ak_rtsp] %s: AE frame rate from conf: "
+                       "%u fps/%u lines -> %u fps/%u lines (gain %u/%u)\n",
+                       log_prefix,
+                       g_conf_frame_rate[0], g_conf_frame_rate[1],
+                       g_conf_frame_rate[3], g_conf_frame_rate[4],
+                       g_conf_frame_rate[2], g_conf_frame_rate[5]);
+            }
             break;
         default:
             ISP_SEND(g_isp_single_cmd[mod], 4);
@@ -352,6 +366,16 @@ int isp_reapply_awb_ex(void)
 
     fclose(f);
     return ret;
+}
+
+int isp_apply_conf_sensor_fps(void)
+{
+    uint32_t fps = g_conf_frame_rate[0];
+    if (fps == 0) return -1;
+    /* Same {fps,0,0,fps} payload as before, in a zero-padded buffer so the
+     * driver can never read past it. */
+    uint32_t s[8] = { fps, 0, 0, fps };
+    return isp_tunnel(ISP_INNER_SET_SENSOR_FPS, s);
 }
 
 int isp_tunnel(uint32_t inner_cmd, void *payload)
