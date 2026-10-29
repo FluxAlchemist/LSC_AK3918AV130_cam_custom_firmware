@@ -294,7 +294,8 @@ static void do_set(int fd, const char *param, const char *value)
             tc.duplex = v ? 1 : 0;
         }
         audio_talk_set_cfg(&tc);
-        reply(fd, "OK %s=%d (applied at next talk activation)", param, v);
+        reply(fd, "OK %s=%d (%s)", param, v, !strcmp(param, "talk.gain")
+              ? "applied now if talking" : "applied at next talk activation");
     } else if (!strcmp(param, "venc.minqp") || !strcmp(param, "venc.maxqp")) {
         reply(fd, "ERR %s is read-only in this version "
                   "(requires an encoder restart, not yet implemented)", param);

@@ -94,13 +94,27 @@ static volatile uint32_t g_ring_read  = 0; /* total periods consumed */
  * route and stops writing. The next burst re-PREPAREs from scratch (armSeb's
  * hardware-tested talkback patch does the same).
  *
- * Stock values are the defaults; the knobs that differ between the stock
- * capture and other people's working players (channels, routing, gain,
- * buffer depth) are live-tunable via control.c (talk.*) for hardware
- * testing without a rebuild.
+ * Stock values are the defaults. talk.gain/src/channels/periods (control.c)
+ * substitute into stock's sequence; talk.gain also applies mid-session.
+ * History: an earlier sequence that used the 0x8004 codes as "sets" (and 4
+ * periods) was silent on hardware; the stock replay plays (2026-10-29).
  * ------------------------------------------------------------------------- */
 #define TALK_RING        16384  /* samples (~2 s @ 8 kHz) */
+#ifndef TALK_PREFILL
 #define TALK_PREFILL       480  /* 60 ms jitter buffer before starting */
+#endif
+/* Start-of-session crackle (hardware A/B by ear, 2026-10-29, amp 0.25):
+ * TALK_LEAD_SILENCE_MS=200 (silence written before the first real audio)
+ * took it from clearly audible to little or none; a 300 ms TALK_PREFILL
+ * helped less and inconsistently; TALK_ROUTE_AFTER_RESUME=1 (route + amp
+ * after RESUME/SET_GAIN instead of stock's before-PREPARE) made no
+ * difference and stays off. */
+#ifndef TALK_ROUTE_AFTER_RESUME
+#define TALK_ROUTE_AFTER_RESUME 0
+#endif
+#ifndef TALK_LEAD_SILENCE_MS
+#define TALK_LEAD_SILENCE_MS 200
+#endif
 #define TALK_IDLE_MS      1000  /* no data for this long -> stop + mute */
 #define TALK_CHUNK         256  /* mono samples per write() (32 ms) */
 #define TALK_PERIOD_FRAMES 512  /* PREPARE period, in frames: 1024 B mono = stock */
@@ -109,18 +123,16 @@ static pthread_mutex_t g_talk_lock = PTHREAD_MUTEX_INITIALIZER;
 static int16_t  g_talk_ring[TALK_RING];
 static uint32_t g_talk_head, g_talk_tail;           /* head = write, tail = read */
 
-/* Stock's values (mono, gain 4, route 4 = DAC) except the period count:
- * stock's 16 x 64 ms is ~1 s of driver-side buffering, which is pure added
- * latency once the silence padding keeps it full; 4 keeps it at ~256 ms. */
-static talk_cfg_t g_talk_cfg = { .gain = 4, .src = 4, .channels = 1,
-                                 .periods = 4, .duplex = 0 };
+/* Stock's values: mono, gain 3, route 4 = DAC, 16 periods of 64 ms. */
+static talk_cfg_t g_talk_cfg = { .gain = 3, .src = 4, .channels = 1,
+                                 .periods = 16, .duplex = 0 };
 
 static volatile int g_talk_active = 0;
 static volatile int g_talk_running = 0;
 static volatile int g_talk_thread_started = 0;
 static pthread_t    g_talk_tid;
 
-static int g_mic_gain = 2;   /* audio_init_capture()'s stock "SET_PERIODS(2)" */
+static int g_mic_gain = 2;   /* stock's capture SET_GAIN(2) in audio_init_capture() */
 
 void audio_talk_get_cfg(talk_cfg_t *out)
 {
@@ -210,15 +222,24 @@ static void talk_flush(void)
     pthread_mutex_unlock(&g_talk_lock);
 }
 
-/* Stock's playback start sequence (path-tagged isp_hook capture, see
- * ak_ioctls.h), with the tunable values substituted. */
+/* Stock's playback start sequence, code for code and in order, from
+ * stock_compare_20261028/run2/isp_hook_hooked.log (fd 8, tag=p), with the
+ * tunables substituted for stock's values (gain 3, src 4, mono, 16 periods).
+ * The GET calls are stock's too and kept as-is. */
+static void talk_enable_route(int fd, const talk_cfg_t *c)
+{
+    int32_t v;
+    v = c->src; AUDIO_IOC_WARN("talk SET_SOURCES", ioctl(fd, AKPCM_IOC_SET_SOURCES, &v));
+    v = 1;      AUDIO_IOC_WARN("talk SET_SPEAKER", ioctl(fd, AKPCM_IOC_SET_SPEAKER, &v));
+}
+
 static int talk_start_stream(int fd, const talk_cfg_t *c)
 {
     int32_t v;
     struct akpcm_pars pars;
 
-    v = 0;
-    AUDIO_IOC_WARN("talk SET_SOURCES(0)", ioctl(fd, AKPCM_IOC_SET_SOURCES, &v));
+    AUDIO_IOC_WARN("talk GET_SOURCES", ioctl(fd, AKPCM_IOC_GET_SOURCES, &v));
+    if (!TALK_ROUTE_AFTER_RESUME) talk_enable_route(fd, c);
 
     memset(&pars, 0, sizeof(pars));
     pars.format       = 0;
@@ -236,22 +257,23 @@ static int talk_start_stream(int fd, const talk_cfg_t *c)
         return -1;
     }
 
-    v = AUDIO_SAMPLE_RATE;
-    AUDIO_IOC_WARN("talk SET_RATE", ioctl(fd, AKPCM_IOC_SET_RATE, &v));
+    AUDIO_IOC_WARN("talk GET_RATE",    ioctl(fd, AKPCM_IOC_GET_RATE, &v));
+    AUDIO_IOC_WARN("talk GET_GAIN",    ioctl(fd, AKPCM_IOC_GET_GAIN, &v));
+    AUDIO_IOC_WARN("talk GET_SOURCES", ioctl(fd, AKPCM_IOC_GET_SOURCES, &v));
     v = c->gain;
-    AUDIO_IOC_WARN("talk SET_GAIN", ioctl(fd, AKPCM_IOC_SET_GAIN, &v));
-    v = c->src;
-    AUDIO_IOC_WARN("talk SET_SOURCES", ioctl(fd, AKPCM_IOC_SET_SOURCES, &v));
+    AUDIO_IOC_WARN("talk SET_GAIN",    ioctl(fd, AKPCM_IOC_SET_GAIN, &v));
+    if (TALK_ROUTE_AFTER_RESUME) talk_enable_route(fd, c);
 
-    printf("[talk] speaker ON (gain=%d src=%d ch=%d periods=%d)\n",
-           c->gain, c->src, c->channels, c->periods);
+    printf("[talk] speaker ON (gain=%d src=%d ch=%d periods=%d prefill=%d "
+           "route_after=%d lead=%dms)\n", c->gain, c->src, c->channels, c->periods,
+           TALK_PREFILL, TALK_ROUTE_AFTER_RESUME, TALK_LEAD_SILENCE_MS);
     return 0;
 }
 
 static void talk_stop_stream(int fd)
 {
     int32_t v = 0;
-    ioctl(fd, AKPCM_IOC_SET_SOURCES, &v);   /* mute the route, like stock's idle 0 */
+    ioctl(fd, AKPCM_IOC_SET_SOURCES, &v);   /* mute the route, stock's idle call */
     g_talk_active = 0;
     printf("[talk] speaker OFF\n");
 }
@@ -262,6 +284,7 @@ static void *talk_loop(void *arg)
     int16_t   mono[TALK_CHUNK];
     int16_t   stereo[TALK_CHUNK * 2];
     int       channels = 1;
+    int       gain_applied = -1;
     long long last_data_ms = 0;
     int       consecutive_fails = 0;
 
@@ -284,8 +307,29 @@ static void *talk_loop(void *arg)
                 continue;
             }
             channels      = c.channels;
+            gain_applied  = c.gain;
             g_talk_active = 1;
             last_data_ms  = ak_mono_ms();
+            if (TALK_LEAD_SILENCE_MS > 0) {
+                static const int16_t zeros[TALK_CHUNK * 2];
+                size_t left = (size_t)TALK_LEAD_SILENCE_MS * AUDIO_SAMPLE_RATE / 1000
+                              * sizeof(int16_t) * (size_t)channels;
+                while (left > 0) {
+                    size_t len = left < sizeof(zeros) ? left : sizeof(zeros);
+                    if (write(fd, zeros, len) < 0 && errno != EINTR) break;
+                    left -= len;
+                }
+            }
+        } else {
+            /* talk.gain changes apply mid-session, between writes. */
+            talk_cfg_t c;
+            audio_talk_get_cfg(&c);
+            if (c.gain != gain_applied) {
+                int32_t v = c.gain;
+                AUDIO_IOC_WARN("talk SET_GAIN", ioctl(fd, AKPCM_IOC_SET_GAIN, &v));
+                gain_applied = c.gain;
+                printf("[talk] gain = %d\n", c.gain);
+            }
         }
 
         long long now = ak_mono_ms();
@@ -338,7 +382,9 @@ int audio_set_mic_gain(int gain)
         return -1;
     }
     g_mic_gain = gain;
-    printf("[audio] mic gain = %d\n", gain);
+    v = -1;
+    ioctl(g_audio_fd, AKPCM_IOC_GET_GAIN, &v);
+    printf("[audio] mic gain = %d (driver reads back %d)\n", gain, (int)v);
     return 0;
 }
 
@@ -371,15 +417,16 @@ static int audio_init_capture(void)
     int32_t v;
     struct akpcm_pars pars;
 
-    /* Real order (ground truth): SET_STATE(2) -> GET_PERIODS -> GET_PARS
-     * -> RESET_BUF(-1) -> SET_MODE(0) -> SET_RATE(8000) -> SET_STATE(2) again
-     * -> SET_PERIODS(2). Note SET_STATE's value here is 2, not 0/4 as an
-     * earlier attempt incorrectly assumed — replay the exact value, its
-     * meaning is still unconfirmed. */
+    /* Real order (ground truth, stock run2 fd 6): GET_SOURCES -> SET_GAIN(2)
+     * -> PREPARE -> RESET_BUF(-1) -> RESUME -> GET_RATE -> GET_SOURCES ->
+     * GET_GAIN. Same codes as the earlier "SET_STATE/GET_PERIODS/SET_RATE"
+     * naming, which had the directions backwards (see ak_ioctls.h); the
+     * SET_GAIN is the real mic gain write. */
     v = 2;
-    AUDIO_IOC("SET_STATE(2)", ioctl(g_audio_fd, AKPCM_IOC_SET_STATE, &v));
+    AUDIO_IOC("GET_SOURCES", ioctl(g_audio_fd, AKPCM_IOC_GET_SOURCES, &v));
 
-    AUDIO_IOC_WARN("GET_PERIODS#1", ioctl(g_audio_fd, AKPCM_IOC_GET_PERIODS, &v));
+    v = g_mic_gain;
+    AUDIO_IOC_WARN("SET_GAIN (mic)", ioctl(g_audio_fd, AKPCM_IOC_SET_GAIN, &v));
 
     /* GET_PARS is misnamed — a Ghidra relocation-fix session
      * decompiled ak_pcm.ko's real capture_ioctl dispatch and found this exact
@@ -411,13 +458,13 @@ static int audio_init_capture(void)
     AUDIO_IOC("SET_MODE(0)", ioctl(g_audio_fd, AKPCM_IOC_SET_MODE, 0));
 
     v = AUDIO_SAMPLE_RATE;
-    AUDIO_IOC("SET_RATE(8000)", ioctl(g_audio_fd, AKPCM_IOC_SET_RATE, &v));
+    AUDIO_IOC("GET_RATE", ioctl(g_audio_fd, AKPCM_IOC_GET_RATE, &v));
 
     v = 2;
-    AUDIO_IOC("SET_STATE(2)#2", ioctl(g_audio_fd, AKPCM_IOC_SET_STATE, &v));
+    AUDIO_IOC("GET_SOURCES#2", ioctl(g_audio_fd, AKPCM_IOC_GET_SOURCES, &v));
 
     v = 2;
-    AUDIO_IOC("SET_PERIODS(2)", ioctl(g_audio_fd, AKPCM_IOC_SET_PERIODS, &v));
+    AUDIO_IOC("GET_GAIN", ioctl(g_audio_fd, AKPCM_IOC_GET_GAIN, &v));
 
     printf("[ak_rtsp] audio: %s opened, capture configured (%dHz/%dch/%dbit, "
            "period=%d samples)\n",

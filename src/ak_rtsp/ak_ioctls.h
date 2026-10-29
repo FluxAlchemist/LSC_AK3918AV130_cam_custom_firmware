@@ -575,30 +575,20 @@ struct akpcm_pars {
     uint32_t reserved;
 };
 
-/* SET_RATE — write the target sample rate in Hz (observed value 8000). */
-#define AKPCM_IOC_SET_RATE      0x800450ea  /* _IOW('P',0xea,4) */
-
-/* Best-guess name "STATE" — nr=0x10, size=4, W/R pair. Semantics still not
- * confirmed — values are NOT a simple "0=reset/4=start" lifecycle as
- * originally guessed in §11 (that guess drove the STATE(0)->STATE(4)
- * sequence this file used to document, which is now known wrong — see
- * §23). Real, path-tag-confirmed observed sequences:
- *   capture: SET(2) -> ... -> SET(2) again -> [reads start succeeding]
- *   playback: SET(0) -> ... -> SET(4) (later, well after config)
- * Replay the exact values per stream, don't assume meaning beyond that. */
-#define AKPCM_IOC_SET_STATE     0x80045010  /* _IOW('P',0x10,4) */
-#define AKPCM_IOC_GET_STATE     0x40045010  /* _IOR('P',0x10,4) */
-
-/* Best-guess name "PERIODS" — nr=0x30, size=4, W/R pair. Real, path-tag-
- * confirmed observed value for capture's *initial* config is 2 (not 4 as
- * §11 originally documented — see §23); playback's initial value is 4.
- * Both fds' periods value changes again later during steady-state read/
- * write (not proven required for the initial unlock — not replicated here). */
-#define AKPCM_IOC_SET_PERIODS   0x80045030  /* _IOW('P',0x30,4) */
-#define AKPCM_IOC_GET_PERIODS   0x40045030  /* _IOR('P',0x30,4) */
-
-/* Best-guess name "CAPS" — nr=0x81, GET only, observed value 1. */
-#define AKPCM_IOC_GET_CAPS      0x40045081  /* _IOR('P',0x81,4) */
+/* Direction (resolved 2026-10-29): this driver follows Linux _IOC, so
+ * 0x4004xxxx copies FROM user (set) and 0x8004xxxx copies TO user (get).
+ * Evidence: PREPARE 0x401c50e0 does copy_from_user (Ghidra, see above), and
+ * stock's playback (isp_hook logs payloads after the call) reads
+ * 0x80045030 -> 4, writes 0x40045030 <- 3, then reads 0x80045030 -> 3.
+ * The old names here (SET_STATE/SET_PERIODS/SET_RATE as 0x8004, GET_* as
+ * 0x4004) had it backwards; the codes stock sends are unchanged.
+ * Real names come from the AK3918AV100 SDK's ak_pcm.h (see REAL NAMES). */
+#define AKPCM_IOC_SET_SOURCES   0x40045010  /* nr 0x10: mixer routing (playback 4=DAC, 0=mute; capture 2) */
+#define AKPCM_IOC_GET_SOURCES   0x80045010
+#define AKPCM_IOC_SET_GAIN      0x40045030  /* nr 0x30: capture mic gain 0..7 (stock 2), playback gain (stock 3) */
+#define AKPCM_IOC_GET_GAIN      0x80045030
+#define AKPCM_IOC_SET_SPEAKER   0x40045081  /* nr 0x81: speaker amp enable (stock 1 before PREPARE) */
+#define AKPCM_IOC_GET_RATE      0x800450ea  /* nr 0xea: reads back the PREPAREd rate (8000) */
 
 /* dir=NONE (no size in the request itself) — the 3rd ioctl() arg is used
  * directly as an integer value, NOT a pointer (confirmed: isp_hook.c's
@@ -627,24 +617,20 @@ struct akpcm_pars {
  * berobloom/LSC-1080p-Anyka-Decloud's aoplay.c, a working speaker player on
  * this same board, and by armSeb's talkback patch in issue #2) names the
  * same nr's — which finally explains every "best-guess" name above:
- *   nr 0x10 "STATE"    = IOC_SET_SOURCES — mixer routing. Playback:
- *                        MIXER_OUT_SEL bits 4=DAC, 2=LINEIN, 1=MIC; stock
- *                        sets 0 (muted) before PREPARE and 4 (DAC) after.
- *   nr 0x30 "PERIODS"  = IOC_SET_GAIN — capture: mic gain 0..7 (stock 2);
- *                        playback: output gain (stock 4, later 3).
- *   nr 0x81 "CAPS"     = speaker/amp enable state (stock only reads it: 1).
+ *   nr 0x10 = IOC_SET_SOURCES — mixer routing. Playback:
+ *             MIXER_OUT_SEL bits 4=DAC, 2=LINEIN, 1=MIC.
+ *   nr 0x30 = IOC_SET_GAIN — capture: mic gain 0..7 (stock 2);
+ *             playback: output gain (stock 3).
+ *   nr 0x81 = speaker amp enable (stock sets 1).
  *   nr 0xe0 "GET_PARS" = IOC_PREPARE — commit hw params, allocate the ring.
  *   nr 0xe1 "SET_MODE" = IOC_RESUME — start the stream.
  * So the long-standing playback "SET_MODE(0) crashes the kernel"
  * (__memzero on a NULL 16 KB buffer) was RESUME on a stream that had never
  * been PREPAREd — the exact same missing step that blocked capture until
- * §27. Stock's playback sequence (path-tagged isp_hook capture) is:
- *   SET_SOURCES(0), PREPARE{0,8000,1,16,1024,16,0}, RESUME, SET_RATE(8000),
- *   SET_GAIN(4), SET_SOURCES(4), then write() in 512-byte chunks.
- * Direction-bit caveat: this driver's dispatch compares the FULL request
- * code (§27), and stock uses 0x8004xxxx to set / 0x4004xxxx to read — the
- * opposite of the SDK's _IOW macros. Always replay stock's codes. */
-#define AKPCM_IOC_SET_SOURCES   AKPCM_IOC_SET_STATE
-#define AKPCM_IOC_SET_GAIN      AKPCM_IOC_SET_PERIODS
+ * §27. Stock's playback sequence (path-tagged isp_hook capture, run2 fd 8):
+ *   GET_SOURCES, SET_SOURCES(4), SET_SPEAKER(1),
+ *   PREPARE{0,8000,1,16,1024,16,0}, RESUME, GET_RATE, GET_GAIN,
+ *   GET_SOURCES, SET_GAIN(3), then write() in 512-byte chunks; idle:
+ *   SET_SOURCES(0). Always replay stock's codes. */
 #define AKPCM_IOC_PREPARE       AKPCM_IOC_GET_PARS
 #define AKPCM_IOC_RESUME        AKPCM_IOC_SET_MODE
