@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using LibVLCSharp.Shared;
 using LibVLCSharp.Platforms.Windows;
 using serial_console_dotnet.Controls;
@@ -115,6 +116,15 @@ namespace serial_console_dotnet
             TuningViewModel.SpecialLineReceived += (msg, lvl) => TuningLogTerminal.AppendSpecialLine(msg, lvl);
             TuningLogTerminal.SetTitle("Camera Debug Log");
 
+            // Push-to-talk: Button marks pointer events handled for its own
+            // Click logic, so listen with handledEventsToo. The button captures
+            // the pointer on press, so release fires here even off the button;
+            // CaptureLost/Canceled cover focus loss and touch cancel.
+            TalkButton.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(TalkButton_PointerPressed), true);
+            TalkButton.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(TalkButton_PointerUp), true);
+            TalkButton.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(TalkButton_PointerUp), true);
+            TalkButton.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler(TalkButton_PointerUp), true);
+
             Core.Initialize();
             // LibVLC/MediaPlayer are NOT created here — see PreviewVideoView_Initialized.
             // Constructing LibVLC without the VideoView's SwapChainOptions is what caused
@@ -213,7 +223,7 @@ namespace serial_console_dotnet
             if (e.PropertyName != nameof(CameraTuningViewModel.IsConnected) || _libVLC == null || _mediaPlayer == null)
                 return;
 
-            if (TuningViewModel.IsConnected)
+            if (TuningViewModel.IsConnected && !TuningViewModel.IsTalking)
             {
                 using var media = new Media(_libVLC, TuningViewModel.RtspUrl, FromType.FromLocation);
                 _mediaPlayer.Play(media);
@@ -233,6 +243,36 @@ namespace serial_console_dotnet
         /// card rows.</summary>
         public string FormatParam(string label, double value) => $"{label}: {value:0}";
         public string FormatParam(string label, string value) => $"{label}: {value}";
+
+        // ---- Push-to-talk ----
+        // ak_rtsp serves one RTSP client at a time, so the preview's session
+        // has to end before the talkback session gets accepted, and the
+        // preview reconnects after release (it queues until talk TEARDOWN).
+
+        private async void TalkButton_PointerPressed(object sender, PointerRoutedEventArgs e)
+        {
+            if (TuningViewModel.IsTalking || !TuningViewModel.IsConnected) return;
+            _mediaPlayer?.Stop();
+            if (!await TuningViewModel.StartTalkAsync())
+                RestartPreview(); // failed to start; a release restarts it itself
+        }
+
+        private void TalkButton_PointerUp(object sender, PointerRoutedEventArgs e)
+        {
+            if (!TuningViewModel.IsTalking) return;
+            TuningViewModel.StopTalk();
+            RestartPreview();
+        }
+
+        private void RestartPreview()
+        {
+            if (_libVLC == null || _mediaPlayer == null || !TuningViewModel.IsConnected) return;
+            using var media = new Media(_libVLC, TuningViewModel.RtspUrl, FromType.FromLocation);
+            _mediaPlayer.Play(media);
+        }
+
+        private void TalkGainSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e) =>
+            TuningViewModel.SendSet("talk.gain", ((int)e.NewValue).ToString());
 
         private void TuningConnectButton_Click(object sender, RoutedEventArgs e) => TuningViewModel.Connect();
         private void TuningDisconnectButton_Click(object sender, RoutedEventArgs e) => TuningViewModel.Disconnect();

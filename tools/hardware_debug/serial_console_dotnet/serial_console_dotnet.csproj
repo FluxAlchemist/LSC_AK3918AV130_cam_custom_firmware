@@ -40,6 +40,7 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.2270" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.2.0" />
+    <PackageReference Include="NAudio.WinMM" Version="2.2.1" />
     <PackageReference Include="System.IO.Ports" Version="10.0.9" />
     <!-- Camera Tuning tab: embedded RTSP live preview. Native libvlc.dll is
          placed in the output folder automatically on build; no special

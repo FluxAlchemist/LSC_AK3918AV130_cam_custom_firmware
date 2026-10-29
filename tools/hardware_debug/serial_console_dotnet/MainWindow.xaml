@@ -186,6 +186,24 @@
                                     </StackPanel>
                                 </Border>
 
+                                <!-- Talkback card: push-to-talk, PC mic -> camera speaker over the
+                                     RTSP backchannel. The preview pauses while talking (ak_rtsp
+                                     serves one RTSP client at a time). -->
+                                <Border CornerRadius="8" Background="{StaticResource CardBackgroundBrush}" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="1" Padding="14">
+                                    <StackPanel Spacing="12">
+                                        <TextBlock Text="Talkback" FontSize="14" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
+
+                                        <Button x:Name="TalkButton" Content="{x:Bind TuningViewModel.TalkStatus, Mode=OneWay}" Style="{StaticResource CyanButtonStyle}" HorizontalAlignment="Stretch" Height="48" IsEnabled="{x:Bind TuningViewModel.IsConnected, Mode=OneWay}" />
+
+                                        <StackPanel Spacing="4">
+                                            <TextBlock Text="{x:Bind FormatParam('Speaker gain (stock 3)', TuningViewModel.TalkGain), Mode=OneWay}" FontSize="11" Foreground="{StaticResource TextMutedBrush}" />
+                                            <Slider x:Name="TalkGainSlider" Minimum="0" Maximum="7" StepFrequency="1" Value="{x:Bind TuningViewModel.TalkGain, Mode=TwoWay}" ValueChanged="TalkGainSlider_ValueChanged" />
+                                        </StackPanel>
+
+                                        <TextBlock Text="The preview pauses while you talk. The speaker lags about 1 s." FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource TextMutedBrush}" />
+                                    </StackPanel>
+                                </Border>
+
                                 <!-- Encoder card (read-only in v1) -->
                                 <Border CornerRadius="8" Background="{StaticResource CardBackgroundBrush}" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="1" Padding="14">
                                     <StackPanel Spacing="8">

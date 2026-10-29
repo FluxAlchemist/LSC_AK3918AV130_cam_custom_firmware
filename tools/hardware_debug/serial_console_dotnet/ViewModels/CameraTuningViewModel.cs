@@ -29,6 +29,7 @@ namespace serial_console_dotnet.ViewModels
     public class CameraTuningViewModel : INotifyPropertyChanged
     {
         private readonly CameraControlService _controlService = new();
+        private readonly TalkbackService _talkback = new();
         private readonly DispatcherQueue _dispatcherQueue;
 
         public event PropertyChangedEventHandler? PropertyChanged;
@@ -140,6 +141,53 @@ namespace serial_console_dotnet.ViewModels
         private string _vencMaxQp = "43 (read-only)";
         public string VencMaxQp { get => _vencMaxQp; set => SetProperty(ref _vencMaxQp, value); }
 
+        // ---- Talkback (push-to-talk, PC mic -> camera speaker) ----------------
+
+        /// <summary>Camera speaker gain, talk.gain on the control server
+        /// (0..7, stock 3). Applies live, also mid-session.</summary>
+        private double _talkGain = 3;
+        public double TalkGain { get => _talkGain; set => SetProperty(ref _talkGain, value); }
+
+        private bool _isTalking;
+        public bool IsTalking { get => _isTalking; set => SetProperty(ref _isTalking, value); }
+
+        private string _talkStatus = "Hold to talk";
+        public string TalkStatus { get => _talkStatus; set => SetProperty(ref _talkStatus, value); }
+
+        /// <summary>Starts a push-to-talk session. The caller must have stopped
+        /// the RTSP preview first (ak_rtsp serves one RTSP client at a time).
+        /// Returns false only if the session failed to start (error logged);
+        /// a release during the handshake counts as a normal stop.</summary>
+        public async System.Threading.Tasks.Task<bool> StartTalkAsync()
+        {
+            if (IsTalking) return true;
+            IsTalking = true;
+            TalkStatus = "Connecting...";
+            try
+            {
+                await _talkback.StartAsync(Host);
+                if (IsTalking) TalkStatus = "Talking - release to stop";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                // Released during the handshake: Stop() closed the socket under it.
+                if (!IsTalking) return true;
+                IsTalking = false;
+                TalkStatus = "Hold to talk";
+                SpecialLineReceived?.Invoke($"Talkback failed: {ex.Message}", "error");
+                return false;
+            }
+        }
+
+        public void StopTalk()
+        {
+            if (!IsTalking) return;
+            IsTalking = false;
+            _talkback.Stop();
+            TalkStatus = "Hold to talk";
+        }
+
         // ---- Actions ------------------------------------------------------------
 
         public void Connect()
@@ -160,7 +208,11 @@ namespace serial_console_dotnet.ViewModels
             }
         }
 
-        public void Disconnect() => _controlService.Disconnect();
+        public void Disconnect()
+        {
+            StopTalk();
+            _controlService.Disconnect();
+        }
 
         /// <summary>Sends "SET &lt;param&gt; &lt;value&gt;" — called from the
         /// tab's code-behind on slider PointerReleased / toggle changes so a
@@ -282,6 +334,7 @@ namespace serial_console_dotnet.ViewModels
                 case "night.lock_ms":         if (double.TryParse(value, out var v8)) NightLockMs = v8; break;
                 case "venc.minqp":            VencMinQp = value; break;
                 case "venc.maxqp":            VencMaxQp = value; break;
+                case "talk.gain":             if (double.TryParse(value, out var vtg)) TalkGain = vtg; break;
             }
         }
 
