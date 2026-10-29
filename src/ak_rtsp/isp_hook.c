@@ -47,6 +47,11 @@
  *     there (unlike our crash), and does its own playback write()/capture
  *     read() actually get data through.
  *
+ *   - Every other non-ISP ioctl (2026-10-28): first N calls per distinct
+ *     code with fd, tid, monotonic ms, and the payload for 'V' codes, then a
+ *     count line every 500th call — see log_req(). The 'P'/'A' blocks run
+ *     first, so PCM ioctls stay unthrottled.
+ *
  * No libc dependency — raw ARM EABI syscalls only, works with any libc on camera.
  *
  * Build:
@@ -85,6 +90,8 @@ static long _sc2(long n, long a, long b)
 #define SYS_READ    3
 #define SYS_WRITE   4
 #define SYS_CLOSE   6
+#define SYS_GETTID      224
+#define SYS_CLOCK_GETTIME 263   /* 32-bit timespec variant, see ak_time.h */
 #define O_WRONLY    1
 #define O_CREAT   0100
 #define O_APPEND 02000
@@ -210,6 +217,16 @@ static void w_frac(int fd, uint32_t v, uint32_t d)  /* v/d with 1 decimal */
 {
     w_u32(fd, v/d); w_str(fd, "."); w_u32(fd, (v%d)*10/d);
 }
+/* "[t=<monotonic ms> tid=<n>] " — lets the per-code ioctl log (below) be
+ * read as one ordered timeline across anyka_ipc's threads. */
+static void w_stamp(int fd)
+{
+    int32_t ts[2] = { 0, 0 };
+    _sc2(SYS_CLOCK_GETTIME, 1 /* CLOCK_MONOTONIC */, (long)ts);
+    w_str(fd, "[t="); w_u32(fd, (uint32_t)ts[0] * 1000u + (uint32_t)ts[1] / 1000000u);
+    w_str(fd, " tid="); w_u32(fd, (uint32_t)_sc2(SYS_GETTID, 0, 0));
+    w_str(fd, "] ");
+}
 
 /* ---- throttle for high-frequency calls -------------------------------- */
 static unsigned g_expo_cnt  = 0;
@@ -240,6 +257,77 @@ static uint32_t g_last_sgain = 0, g_last_ispgain = 0;
 static int  g_pcm_fd[MAX_PCM_FDS];
 static char g_pcm_tag[MAX_PCM_FDS];  /* 'c'/'p'/'l' from DEV_PCM_*'s last path char, else '?' */
 static int  g_pcm_fd_n = 0;
+
+/* ---- per-code ioctl catch-all (added 2026-10-28) -----------------------
+ * Logs the first N calls of every distinct ioctl code that the decoders
+ * below don't handle (with payload for 'V'-type codes), then one count line
+ * every REQ_LOG_EVERY calls. Purpose: the full venc ioctl sequence stock
+ * makes after CREATE_ENC (set_iframe_param / ROI / set_function / ... have
+ * no known codes, so they can't be matched by number). 'V' also covers
+ * V4L2-style per-frame ioctls and GET/RELEASE_STREAM, hence the cap.
+ * Unlocked: concurrent first calls may race on the table, which at worst
+ * double-counts a code — acceptable for a capture tool. */
+#define MAX_REQ_CODES    128
+#define REQ_LOG_FIRST_V  300   /* venc range ('V', nr >= 0xc5) */
+#define REQ_LOG_FIRST    20    /* everything else */
+#define REQ_LOG_EVERY    500
+#define REQ_PAYLOAD_MAX  128   /* bytes */
+static uint32_t g_req_code[MAX_REQ_CODES];
+static uint32_t g_req_cnt[MAX_REQ_CODES];
+static int      g_req_n = 0;
+
+static uint32_t req_bump(uint32_t req)
+{
+    for (int i = 0; i < g_req_n; i++)
+        if (g_req_code[i] == req) return ++g_req_cnt[i];
+    if (g_req_n >= MAX_REQ_CODES) return 0;
+    g_req_code[g_req_n] = req;
+    g_req_cnt[g_req_n]  = 1;
+    g_req_n++;
+    return 1;
+}
+
+static void log_req(int fd, uint32_t req, void *arg, int ret)
+{
+    uint32_t n = req_bump(req);
+    if (!n) return;
+    uint32_t type = (req >> 8) & 0xffU;
+    uint32_t nr   = req & 0xffU;
+    uint32_t sz   = (req >> 16) & 0x3fffU;
+    uint32_t first = (type == 0x56U && nr >= 0xc5U) ? REQ_LOG_FIRST_V : REQ_LOG_FIRST;
+    int full = n <= first;
+    if (!full && (n % REQ_LOG_EVERY) != 0) return;
+
+    int f = (int)_sc3(SYS_OPEN, (long)"/tmp/isp_hook.log",
+                      O_WRONLY|O_CREAT|O_APPEND, 0644);
+    if (f < 0) return;
+    w_stamp(f);
+    w_str(f, full ? "IOCTL #" : "IOCTL count="); w_u32(f, n);
+    w_str(f, " fd=");  w_u32(f, (uint32_t)fd);
+    w_str(f, " req="); w_hex(f, req);
+    w_str(f, " nr=");  w_hex(f, nr);
+    w_str(f, " size="); w_u32(f, sz);
+    w_str(f, " ret=");
+    if (ret < 0) { w_str(f, "-"); w_u32(f, (uint32_t)(-ret)); }
+    else w_u32(f, (uint32_t)ret);
+    /* Only dereference arg for 'V' codes: other families (sockets, tty)
+     * sometimes pass integers whose _IOC size field is still non-zero. */
+    if (full && type == 0x56U && sz > 0 && arg) {
+        uint32_t nwords = (sz < REQ_PAYLOAD_MAX ? sz : REQ_PAYLOAD_MAX) >> 2;
+        const uint32_t *p = (const uint32_t *)arg;
+        w_str(f, " payload:");
+        for (uint32_t i = 0; i < nwords; i++) { w_str(f, " "); w_hex(f, p[i]); }
+        if (sz <= REQ_PAYLOAD_MAX && (sz & 3U)) {
+            const uint8_t *b = (const uint8_t *)arg + (nwords << 2);
+            w_str(f, " tail:");
+            for (uint32_t i = 0; i < (sz & 3U); i++) { w_str(f, " "); w_u32(f, b[i]); }
+        }
+    } else if (full) {
+        w_str(f, " arg="); w_hex(f, (uint32_t)(long)arg);
+    }
+    w_str(f, "\n");
+    _sc2(SYS_CLOSE, f, 0);
+}
 
 static int str_has(const char *s, const char *needle)
 {
@@ -377,6 +465,7 @@ int ioctl(int fd, unsigned int req, void *arg)
         int f = (int)_sc3(SYS_OPEN, (long)"/tmp/isp_hook.log",
                           O_WRONLY|O_CREAT|O_APPEND, 0644);
         if (f >= 0) {
+            w_stamp(f);
             w_str(f,"#"); w_u32(f, g_create_enc_seen);
             w_str(f," STOCK CREATE_ENC chn_id=");   w_u32(f, RD32(0x00));
             w_str(f," codec=");               w_hex(f, RD32(0x04));
@@ -494,33 +583,11 @@ int ioctl(int fd, unsigned int req, void *arg)
     }
 
     if (req != ISP_IOCTL_CMD || !arg) {
-        /* -- Known-fd catch-all — added 2026-07-04.
-         * anyka_ipc's three akpcm fds were 6/8/9 in the last successful
-         * capture (fd numbers can drift slightly run to run depending on what
-         * else the process has opened by then, but stay in this general low
-         * range since they're opened early in startup). This catches anything
-         * at all on those specific fds regardless of ioctl magic, as a last
-         * resort in case the "start capture" trigger uses a magic byte that
-         * isn't 'P' or 'A'. Deliberately narrow (a handful of fd numbers, not
-         * every fd) to avoid flooding the log with unrelated network/tty/file
-         * ioctls from the rest of this large, busy process. MUST run only
-         * here (req != ISP_IOCTL_CMD), never before the ISP wrapper check
-         * above — the ISP fd is also opened early and could easily land in
-         * this same fd range, and an unconditional catch would have
-         * swallowed every ISP_IOCTL_CMD call before the detailed AE/WB/
-         * SETREG decoders below ever saw it. */
-        if (fd >= 6 && fd <= 10) {
-            int f = (int)_sc3(SYS_OPEN, (long)"/tmp/isp_hook.log",
-                              O_WRONLY|O_CREAT|O_APPEND, 0644);
-            if (f >= 0) {
-                w_str(f, "FD6-10 fd="); w_u32(f, (uint32_t)fd);
-                w_str(f, " req=");      w_hex(f, req);
-                w_str(f, " arg=");      w_hex(f, (uint32_t)(long)arg);
-                w_str(f, " ret=");      w_u32(f, (uint32_t)ret);
-                w_str(f, "\n");
-                _sc2(SYS_CLOSE, f, 0);
-            }
-        }
+        /* -- Per-code catch-all (replaces the 2026-07-04 fd 6-10 one, which
+         * logged no payloads and missed venc fds outside that range). MUST
+         * run only here, never before the ISP wrapper check, or it would
+         * swallow ISP_IOCTL_CMD before the AE/WB/SETREG decoders below. */
+        log_req(fd, req, arg, ret);
         return ret;
     }
     const struct isp_wrapper *w = (const struct isp_wrapper *)arg;
@@ -690,11 +757,22 @@ int ioctl(int fd, unsigned int req, void *arg)
         if (f >= 0) {
             const uint32_t *pay = (const uint32_t *)w->payload;
             const char *name = isp_cmd_name(cmd);
+            /* Wider dumps for the cmds stock sends and ak_rtsp doesn't
+             * (2026-10-28): FRAME_RATE is 24 B in the driver; USER_PARAMS
+             * carries a nested sub-cmd of unknown size, so take 64 B. */
+            int nwords = 4;
+            switch (cmd) {
+            case 0x4004494eU: case 0x8004494fU:   /* SET/GET_FRAME_RATE  */
+            case 0x4004497aU: case 0x8004497bU:   /* SET/GET_SENSOR_FPS  */
+                nwords = 8; break;
+            case 0x4004496dU:                     /* SET_USER_PARAMS     */
+                nwords = 16; break;
+            }
             if (name) { w_str(f, name); w_str(f, " cmd="); }
             else      { w_str(f, "UNKNOWN cmd="); }
             w_hex(f, cmd);
-            w_str(f," payload[0..3]=");
-            for (int i = 0; i < 4; i++) { w_str(f," "); w_hex(f, pay[i]); }
+            w_str(f," payload=");
+            for (int i = 0; i < nwords; i++) { w_str(f," "); w_hex(f, pay[i]); }
             w_str(f," ret="); w_u32(f, (uint32_t)ret);
             w_str(f,"\n");
             _sc2(SYS_CLOSE, f, 0);

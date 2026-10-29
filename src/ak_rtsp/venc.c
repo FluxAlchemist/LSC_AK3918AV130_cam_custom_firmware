@@ -345,8 +345,8 @@ int venc_bind_vi(void)
     memset(&bind, 0, sizeof(bind));
     bind.venc_chn_id   = 0;
     bind.vi_chn_packed = 0;  /* (dev_idx=0 << 8) | vi_chn=0 */
-    bind.param0        = ENC_WIDTH;
-    bind.param1        = ENC_HEIGHT;
+    bind.frame_rate    = ENC_FPS; /* stock: 15 (was ENC_WIDTH) */
+    bind.frame_depth   = 200;     /* stock: 200 (was ENC_HEIGHT) */
     bind.encode_mode   = 1;  /* kernel mode */
 
     printf("[ak_rtsp] calling BIND_VI_CHN...\n");
@@ -362,9 +362,19 @@ int venc_bind_vi(void)
  * Activate the encoder — starts frame production.
  * Reversed from ak_venc_bind_activate @ 0x001d68a8.
  * ------------------------------------------------------------------------- */
+#ifndef VENC_STOCK_PRE_ACTIVATE
+#define VENC_STOCK_PRE_ACTIVATE 1
+#endif
+
 int venc_activate(void)
 {
     uint32_t chn_id = 0;
+#if VENC_STOCK_PRE_ACTIVATE
+    /* Replayed from stock (isp_hook capture 2026-10-28): 0xf3 with chn_id 0
+     * right before ACTIVATE. Meaning unknown; a failure is logged, not fatal. */
+    if (ioctl(g_chn0_fd, VENC_IOCTL_PRE_ACTIVATE, &chn_id) < 0)
+        perror("VENC_IOCTL_PRE_ACTIVATE");
+#endif
     printf("[ak_rtsp] calling ACTIVATE...\n");
     if (ioctl(g_chn0_fd, VENC_IOCTL_ACTIVATE, &chn_id) < 0) {
         perror("VENC_IOCTL_ACTIVATE");

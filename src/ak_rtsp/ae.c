@@ -122,7 +122,7 @@ int ae_set_tuning(const ae_tuning_t *in)
     return isp_tunnel(ISP_INNER_SET_EXPOSURE, expo);
 }
 
-/* One-time ISP parameter setup (exposure, WB, frame-rate/sensor-fps, AWB_EX,
+/* One-time ISP parameter setup (exposure, frame-rate/sensor-fps, AWB_EX,
  * 3D NR ref). MUST be called before vi_set_channel_attr()/vi_start_capture()
  * (i.e. before STREAMON), not just "early" relative to venc bind.
  *
@@ -177,10 +177,12 @@ int ae_init_isp_params(void)
                pub2[0], pub2[1], pub2[8], pub2[9], pub2[10], pub2[11]);
     }
 
-    /* Manual WB — fixes blue cast. Day gains; night.c switches to neutral
-     * gains when it engages night mode. */
-    if (isp_set_wb_manual(460, 256, 504) == 0)
-        printf("[ae] SET_WB OK\n");
+    /* No manual SET_WB here. The conf's WB block (module 0x13, sent by
+     * isp_pipeline_init()) already carries the same 460/256/504 gains plus
+     * the AWB parameters after them; isp_set_wb_manual() zeroes those, and
+     * that caused the ~256-frame "Division by zero" burst in aec_work after
+     * STREAMON (hardware A/B tests 2026-10-29). Stock sends WB once, from the
+     * conf. */
 
     /* Frame timing — the full 24-byte FRAME_RATE struct from the conf's AE
      * block was already sent by isp_pipeline_init() (stock isp_set_attr,

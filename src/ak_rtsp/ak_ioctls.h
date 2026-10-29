@@ -41,6 +41,7 @@
 
 /* 3D NR reference frame dimensions */
 #define ISP_INNER_3D_NR_REF        0x40044967  /* AK_ISP_set_3d_nr_ref_attr {w,h}         */
+#define ISP_INNER_FLIP_MIRROR      0x40044979  /* AK_ISP_SET_FLIP_MIRROR {flip_en, mirror_en} */
 
 /* OSD / overlay (sub-routed; payload[0] = secondary inner_cmd) */
 #define ISP_INNER_OSD_USER_PARAMS  0x4004496d  /* Ak_ISP_Set_User_Params   @ 0x001463b4   */
@@ -60,6 +61,8 @@
 #define VENC_IOCTL_CREATE_ENC     0x406056e0  /* _IOWR('V',0xe0, venc_create_enc_req[96]) */
 #define VENC_IOCTL_BIND_VI_CHN    0x401456e1  /* _IOW('V',0xe1, venc_bind_vi_req[20]) */
 #define VENC_IOCTL_ACTIVATE       0x400456e2  /* _IOW('V',0xe2, uint32) start encoder */
+#define VENC_IOCTL_PRE_ACTIVATE   0x400456f3  /* _IOW('V',0xf3, uint32) meaning unknown; stock
+                                                 sends chn_id 0 between BIND and ACTIVATE */
 #define VENC_IOCTL_DEACTIVATE     0x400456f5  /* _IOW('V',0xf5, uint32) stop  encoder */
 #define VENC_IOCTL_GET_STREAM     0x402056ea  /* _IOW('V',0xea, venc_stream_req[32]) */
 #define VENC_IOCTL_RELEASE_STREAM 0x402056ff  /* _IOW('V',0xff, venc_stream_req[32]) */
@@ -299,12 +302,15 @@ static inline uint32_t venc_max_fps(int width, int height)
  * encode_mode: 1 = kernel mode (ISP feeds encoder directly, no userspace DQ loop)
  *              0 = user mode   (userspace must DQBUF VI frames and push them)
  * vi_chn_packed: low byte = vi_chn (0=main, 1=sub), high byte = device index (0)
+ * frame_rate/frame_depth: the SDK's APP_BIND_PARAM (ak_video.h). Stock sends
+ *   {0, 0, 15, 200, 1} (isp_hook capture 2026-10-28); these were previously
+ *   filled with width/height, i.e. "1920 fps, 1080-deep frame list".
  * ------------------------------------------------------------------------- */
 struct venc_bind_vi_req {
     uint32_t venc_chn_id;   /* +0x00  venc channel id (0, 1, ...) */
     uint32_t vi_chn_packed; /* +0x04  (dev_idx << 8) | vi_chn */
-    uint32_t param0;        /* +0x08  reserved / extra bind param */
-    uint32_t param1;        /* +0x0c  reserved */
+    uint32_t frame_rate;    /* +0x08  frame rate control (stock: 15) */
+    uint32_t frame_depth;   /* +0x0c  frame list max length (stock: 200) */
     uint32_t encode_mode;   /* +0x10  1=kernel_mode, 0=user_mode */
 };
 

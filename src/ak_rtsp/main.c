@@ -254,6 +254,14 @@ int main(int argc, char **argv)
     if (vi_set_channel_attr()    < 0) goto err;
     if (vi_start_capture()       < 0) goto err;
 
+    /* Stock sends FLIP_MIRROR {flip_en=0, mirror_en=0} right after VI
+     * STREAMON (isp_hook capture 2026-10-28); ak_rtsp never did. */
+    {
+        int32_t fm[2] = { 0, 0 };
+        if (isp_tunnel(ISP_INNER_FLIP_MIRROR, fm) != 0)
+            perror("[ak_rtsp] FLIP_MIRROR (non-fatal)");
+    }
+
 #ifdef AEC_CUSTOM
     if (aec_custom_start()       < 0) goto err;
 #else
@@ -265,10 +273,8 @@ int main(int argc, char **argv)
      * set up the encoder and connect the bridge while the ISP is active. */
     if (open_venc_devices()      < 0) goto err;
 
-    /* Override the kernel's channel state to 1.
-     * Bypasses the CREATE_POOL/CREATE_ENC paradox. */
-    if (ioctl(g_chn0_fd, 0x406056c7, 1) < 0)
-        perror("VENC_IOCTL_SET_CHN_STATE (non-fatal)");
+    /* (The old 0x406056c7 "SET_CHN_STATE" call with arg 1 is gone: stock
+     * never sends 0xc7 — isp_hook capture 2026-10-28.) */
 
     if (venc_create_pool()       < 0) goto err;
     if (venc_create_encoder()    < 0) goto err;
