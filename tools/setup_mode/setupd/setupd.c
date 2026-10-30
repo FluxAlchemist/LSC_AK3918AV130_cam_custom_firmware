@@ -11,6 +11,8 @@
  *   setupd wdt [-p PIDFILE] [--takeover]
  *                               Hardware watchdog feeder. Never writes 'V'.
  *   setupd pad FILE SIZE        Append 0xFF bytes to FILE until it is SIZE bytes.
+ *   setupd sound NAME           Play one of the setup sounds (trigger, ready, step, tick,
+ *                               success, error) on the speaker; the entry script uses it.
  *   watchdog|cmdserver|msgserver|anyka_ipc
  *                               Stub: exit 0. The entry script bind-mounts this binary over
  *                               the vendor daemons in /usr/bin, so stock's start_service
@@ -35,10 +37,14 @@
  *   AKS_SWEEP=0             don't kill leftover processes running from /usr
  *   AKS_USR=/usr            where the APP partition is mounted (sweep; setup.sh)
  *   AKS_SH=/bin/sh          shell for setup.sh (tests: /bin/busybox = busybox ash)
+ *   AKS_SOUND=0             no sounds (also a toggle on the page); AKS_PCM=FILE (tests):
+ *                           write the samples to FILE instead of the speaker
  *   AKS_LED=/sys/class/leds/state_led
  */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <math.h>
+#include <stdint.h>
 #include <crypt.h>
 #include <dirent.h>
 #include <errno.h>
@@ -245,19 +251,160 @@ static void led(int off_ms, int on_ms)      /* off_ms 0 = solid on */
     snprintf(v, sizeof v, "%d", on_ms); led_write("delay_on", v);
 }
 
+static double last_http;            /* uptime of the last page/API request */
+
+static int flash_writing(void)
+{
+    return phase == PH_RESTORING || (phase == PH_RUNNING && cur_step == STEP_FLASH &&
+                                     steps[STEP_FLASH].state == ST_RUNNING);
+}
+
+/* One LED (state_led), kernel timer trigger: it keeps its pattern even while
+ * nothing runs (e.g. while /usr is being overwritten). */
 static void led_update(void)
 {
     switch (phase) {
     case PH_RUNNING: case PH_RESTORING:
-        if (phase == PH_RESTORING || (cur_step == STEP_FLASH && steps[STEP_FLASH].state == ST_RUNNING))
-            led(100, 100);
-        else
-            led(200, 200);
+        if (flash_writing()) led(60, 60);       /* writing flash: don't unplug */
+        else led(200, 200);                     /* working */
         break;
-    case PH_FAILED: led(1000, 150); break;
+    case PH_FAILED: led(1000, 150); break;      /* same error pattern as sd_update.sh */
     case PH_DONE: case PH_REBOOTING: case PH_RESTORED: led(0, 0); break;
-    default: led(1000, 1000);       /* waiting for the phone */
+    default:
+        if (last_http > 0 && uptime() - last_http < 10) led(2000, 100);  /* page open */
+        else led(1000, 1000);                   /* waiting for the phone */
     }
+}
+
+/* ------------------------------------------------------------------- sound */
+/* Soft tones on the camera speaker. Playback replays stock's sequence exactly as
+ * ak_rtsp's talkback does (src/ak_rtsp/audio.c, ioctl numbers from ak_ioctls.h):
+ * SET_SOURCES 4 (DAC), SET_SPEAKER 1 (amp), PREPARE 8 kHz mono 16-bit, 16 periods
+ * of 512 frames, RESUME, SET_GAIN 3 (stock), 200 ms of silence first (start
+ * crackle), SET_SOURCES 0 (mute) at the end. Quiet on purpose: sine tones with
+ * fades, peak amplitude 0.2 of full scale (ticks 0.06-0.07). Each sound plays in a
+ * forked child, so setupd never blocks on the speaker; a missing or busy
+ * device just means no sound. AKS_SOUND=0 or the page's toggle mutes it. */
+
+#define PCM_SET_SOURCES 0x40045010
+#define PCM_GET_SOURCES 0x80045010
+#define PCM_SET_GAIN    0x40045030
+#define PCM_GET_GAIN    0x80045030
+#define PCM_SET_SPEAKER 0x40045081
+#define PCM_GET_RATE    0x800450ea
+#define PCM_PREPARE     0x401c50e0
+#define PCM_RESUME      0x000050e1
+struct pcm_pars { uint32_t format, rate, channels, bits, period_size, period_count, reserved; };
+#define SND_RATE 8000
+
+struct note { short hz, ms, amp; };          /* amp in 1/1000 of full scale; hz 0 = rest */
+#define SND_END { 0, 0, 0 }
+static const struct note snd_trigger[] = { { 392, 300, 160 }, SND_END };                     /* G4 */
+static const struct note snd_ready[]   = { { 523, 160, 170 }, { 659, 160, 170 }, { 784, 380, 180 }, SND_END };
+static const struct note snd_step[]    = { { 659, 90, 140 }, { 784, 160, 140 }, SND_END };   /* E5 G5 */
+static const struct note snd_tick[]    = { { 1047, 35, 60 }, SND_END };
+static const struct note snd_flashtick[] = { { 784, 40, 70 }, SND_END };                    /* while writing flash */
+static const struct note snd_success[] = { { 523, 150, 180 }, { 659, 150, 180 }, { 784, 150, 190 },
+                                           { 1047, 600, 200 }, SND_END };                    /* C E G C */
+static const struct note snd_error[]   = { { 440, 260, 180 }, { 330, 420, 180 }, { 0, 220, 0 },
+                                           { 440, 260, 180 }, { 330, 420, 180 }, SND_END };  /* A4 E4, twice */
+
+static const struct { const char *name; const struct note *seq; } sounds[] = {
+    { "trigger", snd_trigger }, { "ready", snd_ready }, { "step", snd_step }, { "tick", snd_tick }, { "flashtick", snd_flashtick },
+    { "success", snd_success }, { "error", snd_error },
+};
+
+static int sound_on = 1;
+static pid_t snd_pid = -1;
+
+static int pcm_write_all(int fd, const int16_t *s, size_t n)
+{
+    return write_all(fd, s, n * sizeof *s);
+}
+
+/* Runs in the child. AKS_PCM=FILE (tests): raw samples appended to FILE, no ioctls. */
+static int snd_play_seq(const struct note *seq)
+{
+    const char *test = getenv("AKS_PCM");
+    int fd = test && *test ? open(test, O_WRONLY | O_CREAT | O_APPEND, 0644) : open("/dev/pcmC0D0p", O_WRONLY);
+    int16_t buf[256];
+    int32_t v;
+    if (fd < 0) return 1;
+    if (!(test && *test)) {
+        struct pcm_pars p = { 0, SND_RATE, 1, 16, 512 * 2, 16, 0 };
+        ioctl(fd, PCM_GET_SOURCES, &v);
+        v = 4; ioctl(fd, PCM_SET_SOURCES, &v);
+        v = 1; ioctl(fd, PCM_SET_SPEAKER, &v);
+        if (ioctl(fd, PCM_PREPARE, &p) < 0 || ioctl(fd, PCM_RESUME, 0) < 0) { close(fd); return 1; }
+        ioctl(fd, PCM_GET_RATE, &v); ioctl(fd, PCM_GET_GAIN, &v); ioctl(fd, PCM_GET_SOURCES, &v);
+        v = 3; ioctl(fd, PCM_SET_GAIN, &v);
+        memset(buf, 0, sizeof buf);
+        for (int i = 0; i < SND_RATE / 5; i += 256) pcm_write_all(fd, buf, 256);   /* 200 ms lead */
+    }
+    double ph = 0;
+    for (const struct note *n = seq; n->ms; n++) {
+        int len = n->ms * SND_RATE / 1000, att = SND_RATE / 125;   /* 8 ms attack */
+        for (int i = 0; i < len; i += 256) {
+            int k = len - i < 256 ? len - i : 256;
+            for (int j = 0; j < k; j++) {
+                int t = i + j;
+                double env = t < att ? (double)t / att : exp(-3.0 * (t - att) / len);   /* chime decay */
+                if (len - t < att) env *= (double)(len - t) / att;                     /* no click */
+                ph += 2 * M_PI * n->hz / SND_RATE;
+                buf[j] = n->hz ? (int16_t)(32767.0 * n->amp / 1000 * env * sin(ph)) : 0;
+            }
+            pcm_write_all(fd, buf, k);
+        }
+    }
+    if (!(test && *test)) {
+        /* 1 s of silence: the driver buffers up to 16 x 64 ms, so the tones have
+         * played out before the route is muted */
+        memset(buf, 0, sizeof buf);
+        for (int i = 0; i < SND_RATE; i += 256) pcm_write_all(fd, buf, 256);
+        v = 0; ioctl(fd, PCM_SET_SOURCES, &v);
+    }
+    close(fd);
+    return 0;
+}
+
+static const struct note *snd_find(const char *name)
+{
+    for (unsigned i = 0; i < sizeof sounds / sizeof sounds[0]; i++)
+        if (!strcmp(sounds[i].name, name)) return sounds[i].seq;
+    return NULL;
+}
+
+static void snd_reap(void)
+{
+    if (snd_pid > 0 && waitpid(snd_pid, NULL, WNOHANG) == snd_pid) snd_pid = -1;
+}
+
+/* wait_ms > 0: block until it has played (the success jingle before the reboot). */
+static void sound(const char *name, int wait_ms)
+{
+    const struct note *seq = snd_find(name);
+    snd_reap();
+    if (!sound_on || !seq) return;
+    if (snd_pid > 0) {
+        if (strstr(name, "tick")) return;         /* never queue ticks */
+        for (int i = 0; i < 40 && snd_pid > 0; i++) { sleep_ms(50); snd_reap(); }   /* let it finish */
+        if (snd_pid > 0) { kill(snd_pid, SIGKILL); waitpid(snd_pid, NULL, 0); snd_pid = -1; }
+    }
+    pid_t pid = fork();
+    if (pid == 0) _exit(snd_play_seq(seq));
+    if (pid < 0) return;
+    snd_pid = pid;
+    if (wait_ms > 0) {
+        for (int i = 0; i < wait_ms / 50 && snd_pid > 0; i++) { sleep_ms(50); snd_reap(); }
+    }
+}
+
+static int sound_main(int argc, char **argv)   /* setupd sound NAME (the entry script) */
+{
+    const struct note *seq = argc == 3 ? snd_find(argv[2]) : NULL;
+    if (!seq) { fprintf(stderr, "usage: setupd sound trigger|ready|step|tick|flashtick|success|error\n"); return 2; }
+    if (!strcmp(env("AKS_SOUND", "1"), "0")) return 0;
+    return snd_play_seq(seq);
 }
 
 /* ------------------------------------------------------------ the step job */
@@ -503,6 +650,35 @@ static int do_settings(char *err, size_t errsz)
     if (rc) { snprintf(err, errsz, "could not write %s: %s", path, strerror(errno)); return -1; }
     logline("wrote %s (root password changed)", path);
 
+    /* 2b. passwd: busybox login only reads shadow when root's passwd field is "x".
+     * Some units have an inline hash there (this one had root:$1$...: = admin while
+     * the factory CONFIG has root:x:), which would keep the old password working
+     * and the new one ignored. Point root at shadow; keep everything else. */
+    snprintf(path, sizeof path, "%s/passwd", AKS_ETC);
+    f = fopen(path, "r");
+    if (f) {
+        char line[512];
+        int changed = 0;
+        while (fgets(line, sizeof line, f)) {
+            char *rest;
+            if (!strncmp(line, "root:", 5) && (rest = strchr(line + 5, ':')) && strncmp(line + 5, "x:", 2)) {
+                buf_printf(&b, "root:x");
+                buf_add(&b, rest, strlen(rest));
+                changed = 1;
+            } else
+                buf_add(&b, line, strlen(line));
+        }
+        fclose(f);
+        if (changed) {
+            struct stat st;
+            mode_t m = stat(path, &st) == 0 ? (st.st_mode & 07777) : 0644;
+            rc = write_atomic(path, b.p, b.n, m);
+            if (rc) { free(b.p); snprintf(err, errsz, "could not write %s: %s", path, strerror(errno)); return -1; }
+            logline("wrote %s (root had an inline hash there; now uses shadow)", path);
+        }
+        free(b.p); b = (struct buf){ 0 };
+    }
+
     /* 3. ak_setup.conf (read by our main.sh) */
     buf_printf(&b, "# written by setupd\ntelnet=%d\nftp=%d\n", cfg.telnet, cfg.ftp);
     snprintf(path, sizeof path, "%s/ak_setup.conf", AKS_ETC);
@@ -525,6 +701,7 @@ static void fail_step(int i, const char *why)
     if (!error_msg[0]) snprintf(error_msg, sizeof error_msg, "step \"%s\" failed", steps[i].id);
     phase = PH_FAILED;
     logline("step %s FAILED: %s", steps[i].id, error_msg);
+    sound("error", 0);
 }
 
 static void run_next(void)
@@ -536,6 +713,7 @@ static void run_next(void)
             for (int i = cur_step; i < NSTEPS; i++) steps[i].state = ST_SKIP;
             phase = PH_DONE;
             logline("backup finished; nothing else to do. Remove the card, or restart with the button.");
+            sound("success", 0);
             return;
         }
         s->state = ST_RUNNING; s->pct = 0; s->msg[0] = 0;
@@ -545,12 +723,15 @@ static void run_next(void)
             char err[300] = "";
             if (do_settings(err, sizeof err)) { fail_step(cur_step, err); return; }
             s->state = ST_OK; s->pct = 100;
+            sound("step", 0);
             cur_step++;
             continue;
         }
         if (cur_step == STEP_FINISH) {
             phase = PH_REBOOTING;
             logline("all steps done; renaming the flag file and restarting");
+            led_update();
+            sound("success", 4000);         /* plays out before the reboot cuts it */
             if (!dryrun) {
                 /* the card gets unmounted: continue the log in /tmp */
                 char p[512];
@@ -573,13 +754,14 @@ static void job_handle_done(int rc)
         return;
     }
     if (job.kind == JOB_RESTORE) {
-        if (rc == 0) { phase = PH_RESTORED; app_dirty = 0; logline("stock APP restored and verified"); }
-        else { phase = PH_FAILED; if (!error_msg[0]) snprintf(error_msg, sizeof error_msg, "restore failed (%d)", rc); logline("restore FAILED"); }
+        if (rc == 0) { phase = PH_RESTORED; app_dirty = 0; logline("stock APP restored and verified"); sound("success", 0); }
+        else { phase = PH_FAILED; if (!error_msg[0]) snprintf(error_msg, sizeof error_msg, "restore failed (%d)", rc); logline("restore FAILED"); sound("error", 0); }
         return;
     }
     if (job.kind == JOB_REBOOT) {                  /* only returns in a dry run or on error */
         phase = rc ? PH_FAILED : PH_DONE;
         if (rc && !error_msg[0]) snprintf(error_msg, sizeof error_msg, "reboot failed");
+        if (rc) sound("error", 0);
         return;
     }
     struct step *s = &steps[cur_step];
@@ -587,6 +769,7 @@ static void job_handle_done(int rc)
     s->state = ST_OK; s->pct = 100;
     logline("step %s ok", s->id);
     if (cur_step == STEP_FINISH) { phase = PH_DONE; return; }   /* dry run: finish returns */
+    sound("step", 0);
     cur_step++;
     run_next();
 }
@@ -693,8 +876,8 @@ static void status_json(struct buf *b)
 {
     int supported = !strcmp(info_get("supported"), "1");
     int idle_like = !busy() && (phase == PH_IDLE || phase == PH_FAILED || phase == PH_RESTORED);
-    buf_printf(b, "{\"phase\":\"%s\",\"mode\":\"%s\",\"dryrun\":%d,\"busy\":%d,\"app_dirty\":%d,\"uptime\":%.0f,\"error\":",
-               ph_name[phase], mode == MODE_BACKUP ? "backup" : "install", dryrun, busy(), app_dirty, uptime());
+    buf_printf(b, "{\"phase\":\"%s\",\"mode\":\"%s\",\"dryrun\":%d,\"busy\":%d,\"app_dirty\":%d,\"uptime\":%.0f,\"sound\":%d,\"error\":",
+               ph_name[phase], mode == MODE_BACKUP ? "backup" : "install", dryrun, busy(), app_dirty, uptime(), sound_on);
     buf_json_str(b, error_msg);
     buf_printf(b, ",\"cur\":%d,\"steps\":[", cur_step);
     for (int i = 0; i < NSTEPS; i++) {
@@ -821,6 +1004,7 @@ static void http_handle(struct conn *c, char *req, char *body)
     char *q = strchr(path, '?');
     if (q) *q = 0;
     int ours = !host[0] || !strcmp(host, AKS_IP);
+    if (ours) last_http = uptime();
 
     if (!strcmp(method, "GET") && (!strcmp(path, "/") || !strcmp(path, "/index.html"))) {
         if (!ours) { redirect(c); return; }       /* captive portal: someone else's site */
@@ -837,6 +1021,13 @@ static void http_handle(struct conn *c, char *req, char *body)
         else if (!strcmp(a, "retry")) err = act_retry();
         else if (!strcmp(a, "restore")) err = act_restore();
         else if (!strcmp(a, "reboot")) err = act_reboot();
+        else if (!strcmp(a, "sound")) {
+            char v[4];
+            sound_on = !(form_get(body, "on", v, sizeof v) > 0 && v[0] == '0');
+            logline("sounds %s", sound_on ? "on" : "off");
+            if (sound_on) sound("step", 0);
+            err = NULL;
+        }
         else err = "unknown action";
         respond_result(c, err);
     } else
@@ -938,10 +1129,11 @@ static int serve_main(void)
     int ds = listen_on(SOCK_DGRAM, dns_port);
     logline("setupd started: http :%d %s, dns :%d %s, log %s%s", http_port, hs >= 0 ? "ok" : "FAILED",
             dns_port, ds >= 0 ? "ok" : "FAILED", log_path, dryrun ? ", DRY RUN" : "");
-    if (hs < 0) return 1;
+    if (hs < 0) { sound("error", 3000); return 1; }
+    sound("ready", 0);                 /* AP (started just before us) + page are up */
     for (int i = 0; i < MAXC; i++) conns[i].fd = -1;
     if (job_start(JOB_DETECT, "detect")) { phase = PH_IDLE; info_set("supported", "0"); info_set("reason", "cannot run setup.sh"); }
-    double t_start = uptime(), t_sweep = 0;
+    double t_start = uptime(), t_sweep = 0, t_tick = 0;
 
     for (;;) {
         struct pollfd pf[MAXC + 3];
@@ -982,6 +1174,14 @@ static int serve_main(void)
         for (int i = 0; i < MAXC; i++)
             if (conns[i].fd >= 0 && now - conns[i].t0 > 15) conn_close(&conns[i]);
         if (sweep_on && now - t_sweep >= (now - t_start < 120 ? 2 : 30)) { sweep(); t_sweep = now; }
+        snd_reap();
+        /* busy ticks: every 5 s, faster (2 s, lower note) while APP is being written.
+         * flash_tool verifies every 4 KB chunk and setup.sh the whole partition, so
+         * speaker DMA during the write would show up as retries, not a bad flash. */
+        if ((phase == PH_RUNNING || phase == PH_RESTORING) && now - t_tick >= (flash_writing() ? 2 : 5)) {
+            sound(flash_writing() ? "flashtick" : "tick", 0);
+            t_tick = now;
+        }
         led_update();
     }
 }
@@ -1082,8 +1282,9 @@ int main(int argc, char **argv)
         return 0;                                  /* stub over a vendor daemon */
     if (argc > 1 && !strcmp(argv[1], "wdt")) return wdt_main(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "pad")) return pad_main(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "sound")) return sound_main(argc, argv);
     if (argc > 1 && strcmp(argv[1], "serve")) {
-        fprintf(stderr, "usage: setupd [serve] | wdt [-p PIDFILE] [--takeover] | pad FILE SIZE\n");
+        fprintf(stderr, "usage: setupd [serve] | wdt [-p PIDFILE] [--takeover] | pad FILE SIZE | sound NAME\n");
         return 2;
     }
     AKS_DIR = env("AKS_DIR", "/tmp/ak_setup");
@@ -1093,6 +1294,7 @@ int main(int argc, char **argv)
     AKS_LED = env("AKS_LED", "/sys/class/leds/state_led");
     AKS_USR = env("AKS_USR", "/usr");
     dryrun = !strcmp(env("AKS_DRYRUN", "0"), "1");
+    sound_on = strcmp(env("AKS_SOUND", "1"), "0") != 0;
     sweep_on = strcmp(env("AKS_SWEEP", "1"), "0") != 0;
     return serve_main();
 }

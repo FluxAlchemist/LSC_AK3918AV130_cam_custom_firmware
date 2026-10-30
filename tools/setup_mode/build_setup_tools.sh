@@ -73,7 +73,7 @@ D="$SRC/setupd"
 mkdir -p "$D"
 (cd "$HERE/setupd" && xxd -i page.html) > "$D/page.h"
 $CC -std=gnu99 -Os -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -I"$D" -o "$OUT/setupd" \
-    "$HERE/setupd/setupd.c" "$ATOM" -static -s
+    "$HERE/setupd/setupd.c" "$ATOM" -lm -static -s
 
 for p in mksquashfs setupd; do
     (cd "$OUT" && md5sum "$p" > "$p.md5")

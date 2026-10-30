@@ -90,15 +90,20 @@ if [ -n "$BAD" ]; then log "ERROR: damaged files on the card:$BAD"; led_error; e
 # --- AP settings next: a bad flag file must leave the stock boot untouched ---
 CR=$(printf '\r')
 get() { sed -n "s/^$1=//p" "$CONF" | sed "s/$CR\$//" | tail -n 1; }
+# sound=off (or 0) in the flag file: no tones (the page has a toggle too)
+case $(get sound) in off|0|no) SND=0 ;; *) SND=1 ;; esac
+snd() { [ $SND = 1 ] && AKS_SOUND=1 $D/setupd sound $1 > /dev/null 2>&1 & SNDPID=$!; }
+[ -d $LED ] && { echo none > $LED/trigger; echo 1 > $LED/brightness; }     # solid: setup triggered
+snd trigger
 SSID=$(get ssid)
 PSK=$(get wpa_passphrase)
 CH=$(get channel)
 case $CH in [1-9]|1[0-3]) ;; *) CH=6 ;; esac
 if [ ${#SSID} -lt 1 ] || [ ${#SSID} -gt 32 ]; then
-    log "ERROR: ssid= in _ht_ap_mode.conf must be 1-32 characters"; led_error; exit 0
+    log "ERROR: ssid= in _ht_ap_mode.conf must be 1-32 characters"; led_error; wait; snd error; exit 0
 fi
 if [ ${#PSK} -lt 8 ] || [ ${#PSK} -gt 63 ] || [ "$PSK" = $DEFAULT_PSK ]; then
-    log "ERROR: set your own wpa_passphrase= (8-63 characters) in _ht_ap_mode.conf"; led_error; exit 0
+    log "ERROR: set your own wpa_passphrase= (8-63 characters) in _ht_ap_mode.conf"; led_error; wait; snd error; exit 0
 fi
 
 # --- 3. stub the vendor daemons (start_service runs after we return) ---
@@ -147,7 +152,8 @@ if kill -0 "$(cat $D/hostapd.pid 2>/dev/null)" 2>/dev/null; then log "AP \"$SSID
 else log "ERROR: hostapd did not start: $(tail -n 3 $D/hostapd.out)"; fi
 
 # --- 6. the setup page ---
-setsid $D/setupd serve < /dev/null > $D/setupd.out 2>&1 &
+wait $SNDPID 2>/dev/null           # let the trigger tone finish (not plain wait: the feeder is a child too)
+AKS_SOUND=$SND setsid $D/setupd serve < /dev/null > $D/setupd.out 2>&1 &
 touch $D/ready
 if kill -0 "$(cat $D/wdt.pid 2>/dev/null)" 2>/dev/null; then log "watchdog feeder running ($(cat $D/wdt.log))"
 else log "WARNING: watchdog feeder not running: $(cat $D/wdt.log)"; fi

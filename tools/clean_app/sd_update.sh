@@ -63,8 +63,14 @@ if [ -f $U/reset_password ]; then
     else
         echo "root:$HASH:0:0:99999:7:::" >> /etc/config/shadow
     fi
+    # login only reads shadow when root's passwd field is "x"; some units have
+    # an inline hash there (this one did), which would win over shadow.
+    if [ -f /etc/config/passwd ] && ! grep -q '^root:x:' /etc/config/passwd; then
+        sed -i 's|^root:[^:]*:|root:x:|' /etc/config/passwd && log "passwd: root now uses shadow"
+    fi
     sync
-    if grep -q "^root:$HASH:" /etc/config/shadow; then log "root password reset to admin"; done_as $U/reset_password done
+    if grep -q "^root:$HASH:" /etc/config/shadow && { [ ! -f /etc/config/passwd ] || grep -q '^root:x:' /etc/config/passwd; }; then
+        log "root password reset to admin"; done_as $U/reset_password done
     else log "FAILED to reset password"; done_as $U/reset_password failed; fi
 fi
 

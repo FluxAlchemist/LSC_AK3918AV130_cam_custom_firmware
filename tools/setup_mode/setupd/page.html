@@ -52,11 +52,13 @@ details summary{cursor:pointer;font-weight:600}
 pre{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all;
 margin:10px 0 0;max-height:320px;overflow:auto}
 .hide{display:none}
+.top{display:flex;justify-content:space-between;align-items:center;gap:10px}
+button.sm{flex:none;font-size:13px;font-weight:600;padding:6px 10px}
 </style>
 </head>
 <body>
 <main>
-<h1>Camera setup</h1>
+<div class="top"><h1>Camera setup</h1><button class="sm" id="bsnd" type="button" aria-pressed="true">Sound on</button></div>
 <p class="sub" id="sub">Checking the camera&hellip;</p>
 
 <div id="banners"></div>
@@ -123,6 +125,7 @@ function render(){
     done:s.mode==="backup"?"Backup finished.":"Finished.",rebooting:"Restarting the camera…",
     restoring:"Restoring the stock firmware…",restored:"Stock firmware restored."}[s.phase]||s.phase;
   $("sub").textContent=sub;
+  $("bsnd").textContent=s.sound?"Sound on":"Sound off";$("bsnd").setAttribute("aria-pressed",s.sound?"true":"false");
   if(s.dryrun)b+=banner("warn","<b>Dry run:</b> nothing is flashed, renamed or rebooted.");
   if(i.supported==="0"&&s.phase!=="detecting")
     b+=banner("warn","<b>Backup only.</b> This camera did not pass the checks for installing: "+esc(i.reason||"unknown")+
@@ -216,6 +219,7 @@ $("showpw").addEventListener("change",function(){
   var t=this.checked?"text":"password";["psk","rootpw","rootpw2"].forEach(function(id){$(id).type=t})});
 $("bb").onclick=function(){if(confirm("Save a copy of the camera's flash to the SD card, and change nothing else?"))post("backup")};
 $("br").onclick=function(){post("retry")};
+$("bsnd").onclick=function(){if(S)post("sound","on="+(S.sound?0:1),function(){S.sound=S.sound?0:1;render()})};
 $("bs").onclick=function(){if(confirm("Write the stock firmware from the card's backup back to the camera?"))post("restore")};
 $("bx").onclick=function(){if(confirm("Restart the camera now?"))post("reboot")};
 document.querySelectorAll('[name=telnet],[name=ftp]').forEach(function(e){e.onchange=function(){S&&render()}});

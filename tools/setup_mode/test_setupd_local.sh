@@ -50,6 +50,8 @@ mtd7: 00500000 00001000 "APP"
 EOF
     unsquashfs -q -n -d $T/usr $DUMP/mtdblock7.bin > /dev/null
     cp $DUMP/config_extracted/shadow $T/etc/shadow
+    # like this camera's CONFIG: root's hash inline in passwd (login then ignores shadow)
+    sed 's|^root:x:|root:$1$inline00$OLDADMINHASHxxxxxxxxx.:|' $DUMP/config_extracted/passwd > $T/etc/passwd
     cp -r "$CARD" $T/sd
     sed -i 's/^wpa_passphrase=.*/wpa_passphrase=testpass123/' $T/sd/_ht_ap_mode.conf
     # what the entry script does: tools to RAM
@@ -79,7 +81,7 @@ start_setupd() # [extra env]
 {
     env AKS_DIR=$T/aks AKS_SD=$T/sd AKS_ETC=$T/etc AKS_IP=127.0.0.1 AKS_HTTP_PORT=$PORT AKS_DNS_PORT=5353 \
         AKS_LED=$T/led AKS_SWEEP=0 AKS_USR=$T/usr AKS_MTD=$T/mtd/mtd AKS_PROC_MTD=$T/proc_mtd \
-        AKS_BUSYBOX=/bin/busybox AKS_FLASH_TOOL=$T/aks/flash_tool.fake AKS_REBOOT=$T/aks/bin/reboot AKS_SH=${AKS_SH:-/bin/busybox} "$@" \
+        AKS_BUSYBOX=/bin/busybox AKS_FLASH_TOOL=$T/aks/flash_tool.fake AKS_REBOOT=$T/aks/bin/reboot AKS_PCM=$T/pcm.raw AKS_SH=${AKS_SH:-/bin/busybox} "$@" \
         "$QEMU" -cpu arm926 $T/aks/setupd.arm serve > $T/setupd.out 2>&1 &
     for i in $(seq 50); do curl -s -o /dev/null http://127.0.0.1:$PORT/api/status && break; sleep 0.2; done
 }
@@ -164,14 +166,19 @@ unsquashfs -q -n -d $T/chk/ref $REPO/private/clean_app_build_20261030/ak_rtsp_cl
 # edd036d2 was built on the PC from a non-root unsquashfs (umask 022: stock's 775/664
 # became 755/644); the camera copies /usr's modes as they are. Compare with g-w masked.
 cp -a $T/chk/new $T/chk/new_m && chmod -R g-w $T/chk/new_m
-check "on-'camera' build = edd036d2 (contents, links, modes except g+w)" "diff -r --no-dereference $T/chk/ref $T/chk/new_m > /dev/null && diff <(cd $T/chk/ref && find . -printf '%p %m %l\n' | sort) <(cd $T/chk/new_m && find . -printf '%p %m %l\n' | sort) > /dev/null"
+# sbin/sd_update.sh is newer than edd036d2's (passwd fix): compared with the payload instead.
+check "on-'camera' build = edd036d2 except sd_update.sh (contents, links, modes except g+w)" "cmp -s $T/chk/new/sbin/sd_update.sh $T/sd/ak_setup/payload/sbin/sd_update.sh && diff -r --no-dereference -x sd_update.sh $T/chk/ref $T/chk/new_m > /dev/null && diff <(cd $T/chk/ref && find . -printf '%p %m %l\n' | sort) <(cd $T/chk/new_m && find . -printf '%p %m %l\n' | sort) > /dev/null"
 check "squashfs is gzip, 128K" "unsquashfs -s $T/mtd/mtd7 | grep -q 'Compression gzip' && unsquashfs -s $T/mtd/mtd7 | grep -q 'Block size 131072'"
 check "wpa_supplicant.conf: hex ssid, quoted psk" "ssid_ok && psk_ok"
 check "shadow: root hash verifies" hash_ok
 check "shadow: other lines kept" "[ \$(wc -l < $T/etc/shadow) = \$(wc -l < $DUMP/config_extracted/shadow) ]"
+check "passwd: root points at shadow, other lines kept" "grep -q '^root:x:0:0:root:/:/bin/sh\$' $T/etc/passwd && [ \$(wc -l < $T/etc/passwd) = \$(wc -l < $DUMP/config_extracted/passwd) ] && diff <(tail -n +2 $T/etc/passwd) <(tail -n +2 $DUMP/config_extracted/passwd) > /dev/null"
 check "ak_setup.conf telnet=1 ftp=0" "grep -qx telnet=1 $T/etc/ak_setup.conf && grep -qx ftp=0 $T/etc/ak_setup.conf"
 check "flag renamed" "[ ! -e $T/sd/_ht_ap_mode.conf ] && [ -f $T/sd/_ht_ap_mode.conf.done ]"
 check "no password in the logs" "! grep -rq 'hunter22\|ss#word' $T/sd/ak_setup/setup.log $T/aks/setup.log $T/setupd.out"
+pcm_peak() { python3 -c "import array,sys;a=array.array('h',open(sys.argv[1],'rb').read());print(max(abs(x) for x in a) if a else 0)" "$1"; }
+check "sound: ready + step chimes + ticks + success jingle written" "[ \$(stat -c%s $T/pcm.raw) -gt 40000 ]"
+check "sound: soft (peak <= 0.2 of full scale)" "[ \$(pcm_peak $T/pcm.raw) -le 6554 ] && [ \$(pcm_peak $T/pcm.raw) -gt 3000 ]"
 check "card log written" "grep -q 'step backup ok' $T/sd/ak_setup/setup.log"
 
 echo "=== 2. second run: existing verified backup kept; failing flash -> dirty -> restore"
@@ -230,12 +237,20 @@ echo "=== 4. unsupported unit: missing WiFi driver -> backup only"
 pkill -f "$T/aks/setupd.arm"; sleep 0.5
 mv $T/usr/modules/atbm6x3x_wifi_usb.ko $T/usr/modules/x.ko.off
 start_setupd; api wait 60 > /dev/null
+check "page sound toggle: off" "api post sound on=0 | grep -q '\"ok\": 1' && curl -s http://127.0.0.1:$PORT/api/status | grep -q '\"sound\":0'"
 check "detect: not supported, says why" "api info | grep -q 'no atbm6x3x_wifi_usb.ko'"
 check "install refused" "install_good | grep -q 'not supported'"
 
 echo "=== 5. setupd pad / stub / wdt argument handling"
 head -c 1000 /dev/zero > $T/p; "$QEMU" -cpu arm926 $T/aks/setupd.arm pad $T/p 4096
 check "pad: 0xFF to size" "[ \$(stat -c%s $T/p) = 4096 ] && [ \"\$(tail -c 3096 $T/p | od -v -An -tx1 | tr -d ' \n' | tr -d f)\" = '' ]"
+rm -f $T/snd.raw; AKS_PCM=$T/snd.raw "$QEMU" -cpu arm926 $T/aks/setupd.arm sound ready
+check "sound ready: 700 ms of samples (160+160+380 ms at 8 kHz)" "[ \$(stat -c%s $T/snd.raw) = 11200 ]"
+rm -f $T/snd.raw; AKS_PCM=$T/snd.raw "$QEMU" -cpu arm926 $T/aks/setupd.arm sound flashtick
+check "sound flashtick: 40 ms of samples" "[ \$(stat -c%s $T/snd.raw) = 640 ]"
+rm -f $T/snd.raw; AKS_SOUND=0 AKS_PCM=$T/snd.raw "$QEMU" -cpu arm926 $T/aks/setupd.arm sound error
+check "AKS_SOUND=0: silent" "[ ! -e $T/snd.raw ]"
+check "unknown sound name rejected" "! AKS_PCM=$T/snd.raw $QEMU -cpu arm926 $T/aks/setupd.arm sound bogus 2>/dev/null"
 ln -sf $T/aks/setupd.arm $T/watchdog
 check "stub as /usr/bin/watchdog exits 0 at once" "timeout 5 $QEMU -cpu arm926 $T/watchdog; [ \$? = 0 ]"
 

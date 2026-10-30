@@ -291,6 +291,9 @@ One static C program (zig cc, arm-linux-musleabi, arm926ej-s, 125 KB), single-th
   - `shadow`: root's hash replaced, other lines and fields kept. The hash comes from
     `busybox mkpasswd -m md5 -P 0` with the password on a pipe (it strips the newline: checked
     against `openssl passwd -1`), and setupd re-checks it with `crypt()` before writing.
+  - `passwd`: if root's password field is not `x`, it is set to `x` (other lines and fields kept).
+    busybox login only consults shadow when the field is `x`; this unit had root's hash inline
+    there (T8b), so the shadow change alone left the old password working.
   - `ak_setup.conf`: `telnet=0|1`, `ftp=0|1` (read by our main.sh).
   - Each file: write `.new`, fsync, rename, fsync the directory, read back and compare.
 - **LED** (`state_led`, kernel `timer` trigger, so it keeps blinking with no process): 1 s blink
@@ -298,6 +301,33 @@ One static C program (zig cc, arm-linux-musleabi, arm926ej-s, 125 KB), single-th
   failed, solid = done/restarting.
 - **Sweep**: every 2 s (first 2 min), then every 30 s, SIGKILLs any process whose executable is
   under `/usr` (the partition being overwritten), except the vendor watchdog (left to `--takeover`).
+
+### 3.3a Sounds and the LED
+
+| Event | Sound (`setupd sound NAME`) | LED (`state_led`, kernel timer) |
+|---|---|---|
+| setup triggered (entry script, tools verified) | `trigger`: one soft G4 | solid on |
+| AP + page ready (setupd listening) | `ready`: C5 E5 G5 | 1 s blink |
+| a phone has the page open (request in the last 10 s) | | 100 ms blip every 2 s |
+| a step is running | `tick` every 5 s (35 ms, very quiet) | 200 ms blink |
+| writing APP (flash step, restore) | `flashtick` every 2 s (G5, 40 ms) | 60 ms blink: don't unplug |
+| step done | `step`: E5 G5 | |
+| everything done, restarting | `success`: C5 E5 G5 C6, played to the end *before* the reboot | solid on |
+| restore done / backup-only done | `success` | solid on |
+| a step, the restore or the restart failed; bad flag file | `error`: A4 E4, twice | short flash every second |
+
+Playback is ak_rtsp's talkback sequence, which replays stock's (§ src/ak_rtsp/audio.c):
+`SET_SOURCES 4`, `SET_SPEAKER 1` (amp enable; the driver handles the amp GPIO), `PREPARE`
+8 kHz mono 16-bit, 16 periods of 512 frames, `RESUME`, `SET_GAIN 3`, 200 ms of silence
+first (start crackle), 1 s of silence after (the driver buffers up to 1 s), `SET_SOURCES 0`.
+Tones are sines with an 8 ms attack and a chime-like decay, peak 0.2 of full scale (ticks
+0.06), the same "soft only" rule as the talkback tests. Each sound plays in a forked child, so
+setupd never blocks on the speaker (except the success jingle, which must finish before the
+reboot); if `/dev/pcmC0D0p` can't be opened there is simply no sound. Off: `sound=off` in
+`_ht_ap_mode.conf`, or the Sound button on the page. **Heard on hardware 2026-10-30 (T8b re-run): all worked well** (owner).
+The flash step was silent in that run; on request it now has its own faster tick (`flashtick`,
+G5 40 ms every 2 s) while APP is written (not yet heard). Speaker DMA during the write is not a
+risk to the result: flash_tool verifies every chunk and setup.sh the whole partition.
 
 ### 3.4 The steps after "Install" (`setup.sh`, one at a time, driven by setupd)
 
@@ -452,8 +482,8 @@ passes, as its own small change.
 | T1 ✅ | Our hostapd on hardware: SSID visible, phone joins, gets a DHCP lease from `udhcpd`. **Can't run in the foreground over WiFi telnet** (the old `test_hostapd.sh` way): turning `wlan0` into an AP drops the telnet session and the RTSP stream. Run it on UART, or as a detached, time-limited script that logs to the card and then restores STA mode by itself | **Passed 2026-10-30** (`t1_ap_test.sh`, 300 s): `AP-ENABLED` 7 s after start, a phone joined (WPA2 4-way handshake completed), got `172.14.10.10` from busybox udhcpd and stayed associated for the whole window. hostapd's "read entropy from /dev/random" caused no rejected handshake. Afterwards STA came back with the same IP on the first try, without a driver reload; RTSP 15.2 fps, no oops/div0. (`dumpleases` showed nothing because udhcpd only writes its lease file periodically; cosmetic.) |
 | T6 ✅ | Clean image boots: build it on the PC from this unit's dump, flash over telnet like today, check watchdog feeding, WiFi, RTSP, telnet/FTP toggles, our SD hook | **Passed 2026-10-30**: `ak_rtsp_clean_20261030_005722` (MD5 `f47d1a6d…`) flashed with `install_with_flash_tool.sh`. Boot clean on UART; only our processes run (no vendor watchdog/msgserver/cmdserver/anyka_ipc); WiFi up, telnet root/admin, ftpd running; RTSP 15.2 fps / ~1.48 Mbps; 0 div0, no oops; owner confirmed video and two-way audio on the Synology/go2rtc setup. Multi-minute watchdog stability: see §6. |
 | T7 ✅ | **setupd dry run on the clean image** (`t7_setupd_dry_run.sh`, detached, 600 s): AP `LSC-Setup-test`, setupd with `AKS_DRYRUN=1`, card mounted **read-only**, settings to `/tmp`. The phone joins, the page opens (captive portal or `http://172.14.10.1/`), Install runs detect → backup (checks the card's existing backup) → unit → **build on the camera** → verify → (flash, settings target, flag, reboot skipped). After the AP window: STA back by itself, and the built image is compared file for file with the running APP. | **Passed 2026-10-30** (600 s, ak_rtsp kept running): the owner's phone joined, got 172.14.10.10, entered the settings and the page showed all 7 steps green. detect: supported (kernel, gc20c3, 8 partitions); backup: the card's backup matches this camera (would add MD5SUMS); unit: 214 entries, 7,920 KB staged; build on the camera **32 s** (squashfs 2,969,600 B, same as the PC run); verify 4 s (loop mount, module check, round trip); settings written to the test folder (hex SSID). Afterwards STA came back by itself on the first try, ak_rtsp PID unchanged, 0 oops/div0, and **the on-camera image equals the running APP file for file (214 entries)**, MD5 `24e8eaf2…` (differs from edd036d2 only by timestamps). **RAM: lowest MemAvailable 4.3 MB** during the build (stage ~8 MB + image in tmpfs, plus mksquashfs, with ak_rtsp running); in real setup mode neither ak_rtsp nor anyka_ipc runs, so there is more headroom, but this is the tightest point. Logs: `private/setup_mode_t7_20261030/`. |
-| T8a | **Restore stock through our SD hook**: `original_firmware/mtdblock7.bin` → `ak_update/app.squashfs` + `.md5` (the dump's MD5), power cycle | The restore path (untested so far), and the start state for T8b. Writes the card and flashes APP. |
-| T8b | **The real thing from stock**: card from `make_card.sh` (own AP password), power cycle. The hook runs, stubs, feeder, AP, page; Install with real settings | Covers the old T2 (hook exec, timing, 3-try loop), T3 (bind mount survives `umount -l /mnt`), T4 (replaced: the vendor watchdog never starts) and T5 (`reboot -f` from setup mode, watchdog fallback). Expected: existing backup kept + MD5SUMS added, image = edd036d2's files, `/dev/mtd7` verified, flag `.done`, the clean image boots with the new settings. **The root password changes** (≥ 6 chars, so not `admin`): update `private/tools/tn.py`/`ftp.py` afterwards. |
+| T8a ✅ | **Restore stock through our SD hook**: `original_firmware/mtdblock7.bin` → `ak_update/app.squashfs` + `.md5` (the dump's MD5), power cycle | **Passed 2026-10-30.** The card's `mtdblock7.bin` = the PC dump (`edbcdd50…`); `check_only` run live first: all checks passed (stock's modules = the clean image's). Then reset via the watchdog: at boot the hook checked the MD5 (3.1 s), flashed (4.6 → 18.9 s, 0/1280 chunks retried), verified `/dev/mtd7`, renamed the files `.done` and rebooted; stock up on WiFi ~50 s after the reset. `/dev/mtd7` = `edbcdd50…`, vendor watchdog/cmdserver/msgserver/anyka_ipc running, stock reset `/etc/config/shadow` from `/usr/local/shadow` (root/admin). |
+| T8b ✅ | **The real thing from stock**: card from `make_card.sh` (own AP password), power cycle. The hook runs, stubs, feeder, AP, page; Install with real settings | **Passed 2026-10-30, with one bug found.** Stock booted, the hook started the AP, the owner's phone used the page; backup kept + MD5SUMS added, on-camera build, verify, flash 138.8 → 158.3 s (0/1280 retries, `/dev/mtd7` verified = `41e11ad1…` = `ak_setup/build/app.squashfs`), settings written, flag `.done`, reboot; the clean image came up on the home WiFi ~3 min after the reset (ak_rtsp, telnet, FTP; 0 oops/div0). Covers the old T2/T3/T5; the vendor watchdog never started (T4). **Bug:** the new root password didn't work, the old one did: this unit's `/etc/config/passwd` has root's hash inline (`root:$1$…:`, the factory CONFIG has `root:x:`), and busybox login then never reads shadow. Fixed in setupd and `sd_update.sh` (root's passwd field set to `x`, §3.3). **Re-run 2026-10-30 with the fix and the sounds** (restore to stock via ak_update, then setup, from one reset): passwd rewritten to `root:x`, the new password works and the old one doesn't; both flashes 0/1280 retries; `/dev/mtd7` = `2f55bd2f…` = the card's build; ~2 min from stock boot to restart. |
 
 Watchdog single-open can also be confirmed directly on the clean image (optional, harmless):
 `exec 4>/dev/watchdog` from telnet while main.sh's feeder holds it should fail with
@@ -542,7 +572,7 @@ and a full `build_clean_app.sh` run gives the same per-file MD5 list as edd036d2
 `wsl -u root bash tools/setup_mode/test_setupd_local.sh CARD_DIR` runs the real ARM setupd and
 mksquashfs under qemu-arm `-cpu arm926` (ARMv6+ instructions would trap) and `setup.sh` under
 busybox ash, against this unit's stock dump as the "camera" (mtdblock files as MTD, its APP as
-`/usr`, its CONFIG shadow). flash_tool and reboot are fakes. **47/47 pass (2026-10-30):**
+`/usr`, its CONFIG shadow). flash_tool and reboot are fakes. **55/55 pass (2026-10-30)** (47 before the passwd and sound checks were added):
 
 - detect: untested kernel → backup only with the reason; install refused; `allow_untested`
   works; missing WiFi driver → backup only. Bad form input rejected (password mismatch, short PSK).
@@ -558,6 +588,9 @@ busybox ash, against this unit's stock dump as the "camera" (mtdblock files as M
 - an old backup without MD5SUMS (like this card's) is kept and gets MD5SUMS; another unit's
   backup (one changed byte in KERNEL) is moved to `.old1` and a fresh one written.
 - `setupd pad`, and the stub exits 0 when run as `/usr/bin/watchdog`.
+- passwd with root's hash inline (like this unit) → `root:x:`, other lines kept.
+- sounds (`AKS_PCM=FILE` captures the samples): written during a run, peak ≤ 0.2, exact
+  durations, `AKS_SOUND=0` and the page toggle mute them, unknown names rejected.
 
 Bugs the test found and fixed: the "nothing runs from /usr" preflight matched the literal
 `/usr` and SIGKILLed everything on the host (it now uses the APP mount path and never touches
