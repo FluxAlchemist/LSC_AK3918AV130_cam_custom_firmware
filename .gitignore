@@ -66,3 +66,6 @@ Thumbs.db
 
 # Private
 private/
+
+# SD-card setup mode build workspace (sources, toolchain, outputs)
+/tools/setup_mode/build/
