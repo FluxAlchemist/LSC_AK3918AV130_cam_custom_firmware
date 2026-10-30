@@ -6,6 +6,7 @@
 #   FLASH_TOOL=path bash tools/setup_mode/make_card.sh AK_RTSP OUT_DIR
 #     AK_RTSP     the ak_rtsp binary to install
 #     OUT_DIR     card folder to create (must not exist)
+#     WEBD        web interface binary (default src/webd/webd if built; WEBD=none = without)
 #     FLASH_TOOL  flash_tool binary (default src/ak_rtsp/flash_tool; use a copy that
 #                 has already flashed this camera successfully)
 #
@@ -26,6 +27,8 @@ REPO="$(cd "$HERE/../.." && pwd)"
 AKRTSP="${1:?usage: FLASH_TOOL=path make_card.sh AK_RTSP OUT_DIR}"
 OUT="${2:?usage: FLASH_TOOL=path make_card.sh AK_RTSP OUT_DIR}"
 FLASH_TOOL="${FLASH_TOOL:-$REPO/src/ak_rtsp/flash_tool}"
+WEBD="${WEBD:-$REPO/src/webd/webd}"
+[ "$WEBD" = none ] || [ -f "$WEBD" ] || { echo "missing: $WEBD (build src/webd, or WEBD=none)"; exit 1; }
 B="$HERE/build/out"
 for f in "$AKRTSP" "$FLASH_TOOL" "$B/hostapd" "$B/mksquashfs" "$B/setupd"; do
     [ -f "$f" ] || { echo "missing: $f"; exit 1; }
@@ -50,7 +53,9 @@ lf "$REPO/tools/clean_app/main.sh" "$P/sbin/main.sh"
 lf "$REPO/tools/clean_app/sd_update.sh" "$P/sbin/sd_update.sh"
 cp "$AKRTSP" "$P/bin/ak_rtsp"
 cp "$FLASH_TOOL" "$P/bin/flash_tool"
-(cd "$P" && md5sum bin/ak_rtsp bin/flash_tool sbin/main.sh sbin/sd_update.sh > MD5SUMS)
+PFILES="bin/ak_rtsp bin/flash_tool sbin/main.sh sbin/sd_update.sh"
+if [ "$WEBD" != none ]; then cp "$WEBD" "$P/bin/webd"; PFILES="$PFILES bin/webd"; fi
+(cd "$P" && md5sum $PFILES > MD5SUMS)
 
 # --- checks ---
 FAIL=0
@@ -61,7 +66,7 @@ done
 grep -rl $'\r' "$OUT" --include='*.sh' --include='*.conf' --include=hostapd --include=MD5SUMS && { echo "CR found"; FAIL=1; }
 [ "$(stat -c%s "$OUT/_ht_ap_mode.conf")" -lt 1024 ] || { echo "_ht_ap_mode.conf must stay under 1 KB"; FAIL=1; }
 ls "$OUT"/*.bin 2>/dev/null && { echo ".bin in the card root"; FAIL=1; }
-for f in "$A/setupd" "$A/hostapd_real" "$A/mksquashfs" "$P/bin/ak_rtsp" "$P/bin/flash_tool"; do
+for f in "$A/setupd" "$A/hostapd_real" "$A/mksquashfs" "$P"/bin/*; do
     head -c 20 "$f" | od -An -tx1 | grep -q '7f 45 4c 46 01 01 01' || { echo "not a 32-bit LE ELF: $f"; FAIL=1; }
     readelf -l "$f" 2>/dev/null | grep -q INTERP && { echo "not static: $f"; FAIL=1; }
 done

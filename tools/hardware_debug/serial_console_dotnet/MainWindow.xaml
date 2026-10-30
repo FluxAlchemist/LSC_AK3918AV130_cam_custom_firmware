@@ -81,6 +81,14 @@
                                             <TextBox Text="{x:Bind TuningViewModel.Port, Mode=TwoWay}" HorizontalAlignment="Stretch" />
                                         </StackPanel>
 
+                                        <StackPanel Spacing="4">
+                                            <TextBlock Text="Stream user / password (empty if none)" FontSize="11" Foreground="{StaticResource TextMutedBrush}" />
+                                            <Grid ColumnDefinitions="*, *" ColumnSpacing="8">
+                                                <TextBox x:Name="RtspUserBox" Grid.Column="0" TextChanged="RtspUserBox_TextChanged" LostFocus="RtspLogin_LostFocus" PlaceholderText="user" HorizontalAlignment="Stretch" />
+                                                <PasswordBox x:Name="RtspPasswordBox" Grid.Column="1" PasswordChanged="RtspPasswordBox_PasswordChanged" LostFocus="RtspLogin_LostFocus" PlaceholderText="password" HorizontalAlignment="Stretch" />
+                                            </Grid>
+                                        </StackPanel>
+
                                         <Border CornerRadius="12" Padding="10,4" Background="#1A2238" BorderBrush="#2A3759" BorderThickness="1" HorizontalAlignment="Left">
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                 <Ellipse Width="8" Height="8" Fill="{x:Bind TuningViewModel.StatusColor, Mode=OneWay}" Margin="0,0,8,0" />

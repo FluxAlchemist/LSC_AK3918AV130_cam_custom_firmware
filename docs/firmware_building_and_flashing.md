@@ -68,7 +68,7 @@ The `ak_rtsp` binary is a standalone C program with custom ARMv5TE assembly atom
 > ```bash
 > cd src
 > git clone https://github.com/OpenIPC/smolrtsp.git
-> cd smolrtsp && cmake -S . -B build
+> cd smolrtsp && git checkout 2882cbe && cmake -S . -B build
 > ```
 > No CMake available? See [Building from Source](../README.md#building-from-source) in the main
 > README for a verified-working CMake-less fallback (fetches the same four pinned dependency

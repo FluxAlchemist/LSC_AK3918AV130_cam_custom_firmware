@@ -122,7 +122,8 @@ elif cmd == "log":
 EOF
 }
 
-GOOD=('ssid=Home WiFi "x"' 'psk=pa"ss#word\1' rootpw=hunter22 rootpw2=hunter22 telnet=1 hostname=frontdoor)
+GOOD=('ssid=Home WiFi "x"' 'psk=pa"ss#word\1' rootpw=hunter22 rootpw2=hunter22 telnet=1 hostname=frontdoor
+      rtsp_user=viewer 'rtsp_pw=Str3am!pw' 'rtsp_pw2=Str3am!pw')
 install_good() { api post install "${GOOD[@]}"; }
 ssid_ok() { grep -qx '    ssid=486f6d65205769466920227822' $T/etc/wpa_supplicant.conf; }
 psk_ok() { grep -qxF '    psk="pa"ss#word\1"' $T/etc/wpa_supplicant.conf; }
@@ -154,6 +155,12 @@ check "bad form rejected (password mismatch)" "api post install ssid=x rootpw=hu
 check "bad device name rejected (_)" "api post install ssid=x rootpw=hunter22 rootpw2=hunter22 hostname=front_door | grep -q 'only letters'"
 check "bad device name rejected (leading -)" "api post install ssid=x rootpw=hunter22 rootpw2=hunter22 hostname=-cam | grep -q 'start or end'"
 check "bad form rejected (short psk)" "api post install ssid=x psk=short rootpw=hunter22 rootpw2=hunter22 | grep -q '8 to 63'"
+B=(ssid=x rootpw=hunter22 rootpw2=hunter22)
+check "stream login rejected: passwords differ" "api post install \"\${B[@]}\" rtsp_user=v rtsp_pw=abcdef rtsp_pw2=abcdeg | grep -q 'stream passwords differ'"
+check "stream login rejected: password without user" "api post install \"\${B[@]}\" rtsp_pw=abcdef rtsp_pw2=abcdef | grep -q 'without a stream user'"
+check "stream login rejected: user without password" "api post install \"\${B[@]}\" rtsp_user=v | grep -q '6 to 64'"
+check "stream login rejected: @ in password" "api post install \"\${B[@]}\" rtsp_user=v rtsp_pw=ab@def rtsp_pw2=ab@def | grep -q 'no spaces or'"
+check "stream login rejected: space in user" "api post install \"\${B[@]}\" 'rtsp_user=a b' rtsp_pw=abcdef rtsp_pw2=abcdef | grep -q 'only letters'"
 check "install accepted" "install_good | grep -q '\"ok\": 1'"
 api wait 300 | tee $T/w
 for i in $(seq 20); do [ -f $T/rebooted ] && break; sleep 0.5; done
@@ -168,15 +175,19 @@ unsquashfs -q -n -d $T/chk/ref $REPO/private/clean_app_build_20261030/ak_rtsp_cl
 # edd036d2 was built on the PC from a non-root unsquashfs (umask 022: stock's 775/664
 # became 755/644); the camera copies /usr's modes as they are. Compare with g-w masked.
 cp -a $T/chk/new $T/chk/new_m && chmod -R g-w $T/chk/new_m
-# sbin/sd_update.sh (passwd fix) and sbin/main.sh (hostname) are newer than edd036d2's:
-# those two are compared with the payload instead.
-check "on-'camera' build = edd036d2 except main.sh/sd_update.sh (contents, links, modes except g+w)" "cmp -s $T/chk/new/sbin/sd_update.sh $T/sd/ak_setup/payload/sbin/sd_update.sh && cmp -s $T/chk/new/sbin/main.sh $T/sd/ak_setup/payload/sbin/main.sh && diff -r --no-dereference -x sd_update.sh -x main.sh $T/chk/ref $T/chk/new_m > /dev/null && diff <(cd $T/chk/ref && find . -printf '%p %m %l\n' | sort) <(cd $T/chk/new_m && find . -printf '%p %m %l\n' | sort) > /dev/null"
+# sbin/sd_update.sh (passwd fix, reset_rtsp), sbin/main.sh (hostname, webd) and bin/ak_rtsp (stream
+# login, local control socket) are newer than edd036d2's, and bin/webd is new: those are compared
+# with the payload instead.
+check "on-'camera' build = edd036d2 + bin/webd, except main.sh/sd_update.sh/ak_rtsp (contents, links, modes except g+w)" "cmp -s $T/chk/new/sbin/sd_update.sh $T/sd/ak_setup/payload/sbin/sd_update.sh && cmp -s $T/chk/new/sbin/main.sh $T/sd/ak_setup/payload/sbin/main.sh && cmp -s $T/chk/new/bin/ak_rtsp $T/sd/ak_setup/payload/bin/ak_rtsp && cmp -s $T/chk/new/bin/webd $T/sd/ak_setup/payload/bin/webd && [ \$(stat -c%a $T/chk/new/bin/webd) = 755 ] && diff -r --no-dereference -x sd_update.sh -x main.sh -x ak_rtsp -x webd $T/chk/ref $T/chk/new_m > /dev/null && diff <(cd $T/chk/ref && find . -printf '%p %m %l\n' | sort) <(cd $T/chk/new_m && find . ! -path ./bin/webd -printf '%p %m %l\n' | sort) > /dev/null"
 check "squashfs is gzip, 128K" "unsquashfs -s $T/mtd/mtd7 | grep -q 'Compression gzip' && unsquashfs -s $T/mtd/mtd7 | grep -q 'Block size 131072'"
 check "wpa_supplicant.conf: hex ssid, quoted psk" "ssid_ok && psk_ok"
 check "shadow: root hash verifies" hash_ok
 check "shadow: other lines kept" "[ \$(wc -l < $T/etc/shadow) = \$(wc -l < $DUMP/config_extracted/shadow) ]"
 check "passwd: root points at shadow, other lines kept" "grep -q '^root:x:0:0:root:/:/bin/sh\$' $T/etc/passwd && [ \$(wc -l < $T/etc/passwd) = \$(wc -l < $DUMP/config_extracted/passwd) ] && diff <(tail -n +2 $T/etc/passwd) <(tail -n +2 $DUMP/config_extracted/passwd) > /dev/null"
 check "ak_setup.conf telnet=1 ftp=0 hostname=IPC-frontdoor" "grep -qx telnet=1 $T/etc/ak_setup.conf && grep -qx ftp=0 $T/etc/ak_setup.conf && grep -qx hostname=IPC-frontdoor $T/etc/ak_setup.conf"
+HA1=$(printf '%s' 'viewer:IPCamera:Str3am!pw' | md5sum | cut -d' ' -f1)
+check "ak_setup.conf rtsp_user=viewer, rtsp_ha1=md5(viewer:IPCamera:pw)" "grep -qx rtsp_user=viewer $T/etc/ak_setup.conf && grep -qx rtsp_ha1=$HA1 $T/etc/ak_setup.conf"
+check "stream password not in any written file or the status" "! grep -rqF 'Str3am!pw' $T/etc $T/sd/ak_setup/setup.log $T/aks/setup.log $T/setupd.out && ! curl -s http://127.0.0.1:$PORT/api/status | grep -qF 'Str3am'"
 check "flag renamed" "[ ! -e $T/sd/_ht_ap_mode.conf ] && [ -f $T/sd/_ht_ap_mode.conf.done ]"
 check "no password in the logs" "! grep -rq 'hunter22\|ss#word' $T/sd/ak_setup/setup.log $T/aks/setup.log $T/setupd.out"
 pcm_peak() { python3 -c "import array,sys;a=array.array('h',open(sys.argv[1],'rb').read());print(max(abs(x) for x in a) if a else 0)" "$1"; }

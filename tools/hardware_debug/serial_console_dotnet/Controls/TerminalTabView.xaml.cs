@@ -265,7 +265,7 @@ namespace serial_console_dotnet.Controls
             var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(_explorerWindow);
             _explorerWindow.Explorer.ParentWindowHwnd = hwnd;
             _explorerWindow.Explorer.Initialize(_shellExecution, _serialService, _fileTransfer);
-            _explorerWindow.Explorer.SetFtpCredentials(ViewModel.FtpUsername, ViewModel.FtpPassword);
+            _explorerWindow.Explorer.CredentialsProvider = () => (ViewModel.TelnetUsername, ViewModel.TelnetPassword);
 
             _explorerWindow.Closed += (s, ev) =>
             {

@@ -26,7 +26,8 @@
  * Settings (step "settings") are written here, not in the shell script, so passwords never
  * pass through a shell, a command line or the environment: wpa_supplicant.conf (SSID as hex),
  * shadow (MD5-crypt from busybox "mkpasswd -m md5 -P 0" over a pipe, checked with crypt()),
- * ak_setup.conf (telnet=, ftp=, hostname=).
+ * ak_setup.conf (telnet=, ftp=, hostname=, and rtsp_user= + rtsp_ha1= for ak_rtsp's Digest
+ * login; HA1 is computed when the form arrives and the stream password is wiped at once).
  *
  * Environment (defaults are the real setup mode; the dev test overrides them):
  *   AKS_DIR=/tmp/ak_setup   tools + setup.sh      AKS_SD=/tmp/sd       card root
@@ -67,6 +68,9 @@
 #include <linux/watchdog.h>
 
 #include "page.h"   /* generated from page.html: page_html[], page_html_len */
+#include "md5.h"    /* src/ak_rtsp/md5.c, shared with ak_rtsp */
+
+#define RTSP_REALM "IPCamera"   /* = RTSP_AUTH_REALM in src/ak_rtsp/rtsp_auth.h */
 
 static const char *AKS_DIR, *AKS_SD, *AKS_ETC, *AKS_IP, *AKS_LED, *AKS_USR;
 static char log_path[512];
@@ -226,7 +230,9 @@ static const char *info_get(const char *k)
 
 /* settings from the form, kept in RAM only */
 static struct { int set; char ssid[33]; int ssid_len; char psk[64]; char rootpw[65];
-                char hostname[64]; int telnet, ftp; } cfg;     /* hostname "" = main.sh default */
+                char hostname[64]; int telnet, ftp;
+                char rtsp_user[33], rtsp_ha1[33]; } cfg;       /* hostname "" = main.sh default,
+                                                                   rtsp_user "" = open stream */
 
 /* --------------------------------------------------------------------- LED */
 
@@ -682,12 +688,13 @@ static int do_settings(char *err, size_t errsz)
     /* 3. ak_setup.conf (read by our main.sh) */
     buf_printf(&b, "# written by setupd\ntelnet=%d\nftp=%d\n", cfg.telnet, cfg.ftp);
     if (cfg.hostname[0]) buf_printf(&b, "hostname=%s\n", cfg.hostname);   /* DHCP name, routers show it */
+    if (cfg.rtsp_user[0]) buf_printf(&b, "rtsp_user=%s\nrtsp_ha1=%s\n", cfg.rtsp_user, cfg.rtsp_ha1);
     snprintf(path, sizeof path, "%s/ak_setup.conf", AKS_ETC);
     rc = write_atomic(path, b.p, b.n, 0644);
     free(b.p);
     if (rc) { snprintf(err, errsz, "could not write %s: %s", path, strerror(errno)); return -1; }
-    logline("wrote %s (telnet=%d ftp=%d hostname=%s)", path, cfg.telnet, cfg.ftp,
-            cfg.hostname[0] ? cfg.hostname : "default");
+    logline("wrote %s (telnet=%d ftp=%d hostname=%s rtsp login=%s)", path, cfg.telnet, cfg.ftp,
+            cfg.hostname[0] ? cfg.hostname : "default", cfg.rtsp_user[0] ? cfg.rtsp_user : "off");
     sync();
     return 0;
 }
@@ -843,6 +850,49 @@ static int has_ctrl(const char *s, int n)
     return 0;
 }
 
+/* Stream login (optional; user and password both empty = open stream). Clients take it
+ * in the URL, rtsp://user:password@ip/, so characters that break a URL there are refused
+ * rather than relying on every client's percent-decoding. Only HA1 is kept. */
+static const char *parse_rtsp_login(const char *body)
+{
+    char user[64], pw[128], pw2[128];       /* larger than allowed: too long -> message */
+    const char *err = NULL;
+    int un = form_get(body, "rtsp_user", user, sizeof user);
+    int pn = form_get(body, "rtsp_pw", pw, sizeof pw);
+    int pn2 = form_get(body, "rtsp_pw2", pw2, sizeof pw2);
+    if (un < 0) un = 0, user[0] = 0;
+    if (pn < 0) pn = 0, pw[0] = 0;
+    if (pn2 < 0) pn2 = 0, pw2[0] = 0;
+    if (un == 0 && pn == 0) err = NULL;                            /* no login: open stream */
+    else if (un == 0) err = "Stream password given without a stream user name";
+    else if (un > 32) err = "Stream user name: at most 32 characters";
+    else if (pn < 6 || pn > 64) err = "Stream password: 6 to 64 characters";
+    else if (pn2 != pn || strcmp(pw, pw2)) err = "The two stream passwords differ";
+    else {
+        for (int i = 0; i < un && !err; i++)
+            if (!isalnum((unsigned char)user[i]) && !strchr("-_.", user[i]))
+                err = "Stream user name: only letters, digits and - _ .";
+        for (int i = 0; i < pn && !err; i++)
+            if ((unsigned char)pw[i] < 0x21 || (unsigned char)pw[i] > 0x7e || strchr(":@/?#%", pw[i]))
+                err = "Stream password: printable characters, no spaces or : @ / ? # %";
+    }
+    if (!err && un > 0) {
+        md5_ctx c;
+        uint8_t d[16];
+        md5_init(&c);
+        md5_update(&c, user, un);
+        md5_update(&c, ":" RTSP_REALM ":", sizeof(":" RTSP_REALM ":") - 1);
+        md5_update(&c, pw, pn);
+        md5_final(&c, d);
+        md5_to_hex(d, cfg.rtsp_ha1);
+        memset(&c, 0, sizeof c);
+        snprintf(cfg.rtsp_user, sizeof cfg.rtsp_user, "%s", user);
+    }
+    memset(pw, 0, sizeof pw);
+    memset(pw2, 0, sizeof pw2);
+    return err;
+}
+
 static const char *parse_settings(const char *body)
 {
     char pw2[65];
@@ -879,6 +929,8 @@ static const char *parse_settings(const char *body)
     }
     cfg.telnet = form_get(body, "telnet", v, sizeof v) > 0 && v[0] == '1';
     cfg.ftp = form_get(body, "ftp", v, sizeof v) > 0 && v[0] == '1';
+    const char *e = parse_rtsp_login(body);
+    if (e) return e;
     cfg.set = 1;
     return NULL;
 }
@@ -913,6 +965,8 @@ static void status_json(struct buf *b)
     buf_json_str(b, ssid);
     buf_printf(b, ",\"hostname\":");
     buf_json_str(b, cfg.hostname);
+    buf_printf(b, ",\"rtsp_user\":");
+    buf_json_str(b, cfg.rtsp_user);
     buf_printf(b, ",\"telnet\":%d,\"ftp\":%d},", cfg.telnet, cfg.ftp);
     buf_printf(b, "\"can\":{\"install\":%d,\"backup\":%d,\"retry\":%d,\"restore\":%d,\"reboot\":%d},\"log\":[",
                idle_like && supported, idle_like, !busy() && phase == PH_FAILED && cfg.set && cur_step < NSTEPS,
@@ -943,8 +997,8 @@ static const char *act_install(const char *body, int backup_only)
     error_msg[0] = 0;
     phase = PH_RUNNING;
     if (backup_only) logline("backup only requested");
-    else logline("install requested: ssid %d bytes, telnet=%d ftp=%d%s", cfg.ssid_len, cfg.telnet, cfg.ftp,
-                 dryrun ? " (DRY RUN)" : "");
+    else logline("install requested: ssid %d bytes, telnet=%d ftp=%d rtsp login=%s%s", cfg.ssid_len,
+                 cfg.telnet, cfg.ftp, cfg.rtsp_user[0] ? cfg.rtsp_user : "off", dryrun ? " (DRY RUN)" : "");
     run_next();
     return NULL;
 }

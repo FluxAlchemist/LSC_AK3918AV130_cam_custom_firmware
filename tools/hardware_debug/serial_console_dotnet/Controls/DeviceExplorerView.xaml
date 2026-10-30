@@ -34,23 +34,8 @@
             </Border>
         </Grid>
 
-        <!-- Row 2: FTP Credentials / Progress / Action Buttons -->
+        <!-- Row 2: Progress / Action Buttons (FTP uses the terminal tab's telnet login) -->
         <Grid Grid.Row="2" RowDefinitions="Auto, Auto, Auto">
-            <!-- FTP credentials Panel (Always active, hidden by default) -->
-            <StackPanel x:Name="FtpSettingsPanel" Grid.Row="0" Orientation="Horizontal" Spacing="16" Margin="0,0,0,12" Background="#1D2939" Padding="12,8" CornerRadius="6" Visibility="Collapsed">
-                <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
-                    <TextBlock Text="FTP Active" FontSize="11" FontWeight="Bold" Foreground="{StaticResource CyanAccentBrush}" VerticalAlignment="Center" Margin="0,0,12,0" />
-                    <StackPanel Spacing="2">
-                        <TextBlock Text="FTP Username" FontSize="10" Foreground="{StaticResource TextMutedBrush}" />
-                        <TextBox x:Name="FtpUsernameTextBox" Text="root" Width="90" Height="28" Padding="6,2" FontSize="11" />
-                    </StackPanel>
-                    <StackPanel Spacing="2">
-                        <TextBlock Text="FTP Password" FontSize="10" Foreground="{StaticResource TextMutedBrush}" />
-                        <PasswordBox x:Name="FtpPasswordBox" Password="" Width="110" Height="28" Padding="6,2" FontSize="11" />
-                    </StackPanel>
-                </StackPanel>
-            </StackPanel>
-
             <!-- Progress Indicator -->
             <StackPanel Grid.Row="1" x:Name="TransferProgressPanel" Spacing="4" Visibility="Collapsed" Margin="0,0,0,12">
                 <TextBlock x:Name="TransferStatusText" Text="Starting transfer..." FontSize="11" Foreground="{StaticResource CyanAccentBrush}" />
@@ -59,9 +44,6 @@
 
             <!-- Quick buttons -->
             <Grid Grid.Row="2" ColumnDefinitions="Auto, Auto, Auto, Auto, *, Auto">
-                <Button x:Name="ToggleCredentialsBtn" Grid.Column="0" Click="ToggleCredentialsBtn_Click" Style="{StaticResource OutlineButtonStyle}" Padding="12,8" Margin="0,0,8,0" ToolTipService.ToolTip="FTP Credentials">
-                    <FontIcon Glyph="&#xE1F6;" FontFamily="Segoe Fluent Icons" FontSize="12" />
-                </Button>
                 <Button x:Name="UploadFileBtn" Grid.Column="1" Click="UploadFileBtn_Click" Style="{StaticResource OutlineButtonStyle}" Padding="12,8" Margin="0,0,8,0">
                     <StackPanel Orientation="Horizontal" Spacing="6">
                         <FontIcon Glyph="&#xE898;" FontFamily="Segoe Fluent Icons" FontSize="12" />

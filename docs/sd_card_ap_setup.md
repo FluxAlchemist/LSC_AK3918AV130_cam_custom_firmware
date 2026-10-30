@@ -4,7 +4,7 @@
 > script, the on-camera build pipeline and the card builder (§3, §7) took this camera from
 > stock to the clean image four times from a phone (T8b and re-runs, §4), with the backup kept,
 > 0 flash retries and the settings applied (WiFi, root password, Telnet/FTP, device name).
-> Sounds and LED patterns work. The emulated end-to-end test passes 57/57 (§7.3). The SD-card
+> Sounds and LED patterns work. The emulated end-to-end test passes 64/64 (§7.3). The SD-card
 > update hook (§3.6 item 7) restored stock and reset the root password on hardware. Only tested
 > on this unit's kernel build: others get backup only unless `ak_setup/allow_untested` is set.
 
@@ -280,8 +280,11 @@ One static C program (zig cc, arm-linux-musleabi, arm926ej-s, 125 KB), single-th
   network), **device name** `IPC-<name>` (what the router shows: letters, digits and `-`, up to
   59 after the prefix, no `-` at either end; `_` is refused because dnsmasq-type routers drop
   such DHCP names; empty = `IPCamera`), root password twice (6–64 chars, no control
-  characters), Telnet / FTP checkboxes.
-  Kept in RAM only, never logged.
+  characters), Telnet / FTP checkboxes, optional **stream user + password** (twice) for
+  ak_rtsp's RTSP Digest login (user: letters, digits, `- _ .`, up to 32; password 6–64
+  printable, no space or `: @ / ? # %`, which would break `rtsp://user:pass@ip/` URLs; both
+  empty = stream without password). Kept in RAM only, never logged; the stream password is
+  turned into HA1 = `md5(user:IPCamera:password)` as the form arrives and wiped.
 - **Unit check** at start (`setup.sh detect`): partition layout from `/proc/mtd` (8 partitions,
   APP 5 MiB at mtd7), the modules and files the clean image needs, a sensor driver, the payload's
   MD5SUMS, and the kernel string against the tested list. Anything missing → **backup only**
@@ -300,7 +303,8 @@ One static C program (zig cc, arm-linux-musleabi, arm926ej-s, 125 KB), single-th
     there (T8b), so the shadow change alone left the old password working.
   - `ak_setup.conf`: `telnet=0|1`, `ftp=0|1`, `hostname=IPC-<name>` (read by our main.sh, which
     checks the name again, sets it as the system hostname and sends it as the DHCP host name;
-    a bad or missing value falls back to `IPCamera`, the old fixed name).
+    a bad or missing value falls back to `IPCamera`, the old fixed name), and with a stream
+    login `rtsp_user=` + `rtsp_ha1=` (read by ak_rtsp at start; no `rtsp_user` = open stream).
   - Each file: write `.new`, fsync, rename, fsync the directory, read back and compare.
 - **LED** (`state_led`, kernel `timer` trigger, so it keeps blinking with no process): 1 s blink
   = waiting for the phone, 200 ms = working, 100 ms = writing flash, short flash every second =
@@ -409,6 +413,10 @@ entry point, so the clean image replaces the whole stock init chain behind it wi
    load, before the sensor/WiFi/`ak_rtsp`, when the card has an `/ak_update/` folder:
    - `wpa_supplicant.conf`, `ak_setup.conf` → installed to `/etc/config/` (WiFi/settings recovery)
    - empty `reset_password` → root password back to `admin` (busybox `mkpasswd -m md5`)
+   - empty `reset_rtsp` → `rtsp_user=`/`rtsp_ha1=` removed from `ak_setup.conf`: stream without
+     password again (for a lost stream password). Not hardware-tested yet.
+   - empty `reset_tuning` → `/etc/config/ak_rtsp_tune.conf` removed: image/audio tuning back to
+     the defaults (for a saved tuning that makes the picture unusable). Not hardware-tested yet.
    - `app.squashfs` + `app.squashfs.md5` → flash APP. Checks first: exact size, MD5, loop-mounts
      it, requires `sbin/main.sh`, and every kernel module it shares with the running `/usr` must
      be byte-identical (other hardware revision → rejected; `force` skips only this check).
@@ -493,14 +501,16 @@ passes, as its own small change.
 | T8a ✅ | **Restore stock through our SD hook**: `original_firmware/mtdblock7.bin` → `ak_update/app.squashfs` + `.md5` (the dump's MD5), power cycle | **Passed 2026-10-30.** The card's `mtdblock7.bin` = the PC dump (`edbcdd50…`); `check_only` run live first: all checks passed (stock's modules = the clean image's). Then reset via the watchdog: at boot the hook checked the MD5 (3.1 s), flashed (4.6 → 18.9 s, 0/1280 chunks retried), verified `/dev/mtd7`, renamed the files `.done` and rebooted; stock up on WiFi ~50 s after the reset. `/dev/mtd7` = `edbcdd50…`, vendor watchdog/cmdserver/msgserver/anyka_ipc running, stock reset `/etc/config/shadow` from `/usr/local/shadow` (root/admin). |
 | T8b ✅ | **The real thing from stock**: card from `make_card.sh` (own AP password), power cycle. The hook runs, stubs, feeder, AP, page; Install with real settings | **Passed 2026-10-30, with one bug found.** Stock booted, the hook started the AP, the owner's phone used the page; backup kept + MD5SUMS added, on-camera build, verify, flash 138.8 → 158.3 s (0/1280 retries, `/dev/mtd7` verified = `41e11ad1…` = `ak_setup/build/app.squashfs`), settings written, flag `.done`, reboot; the clean image came up on the home WiFi ~3 min after the reset (ak_rtsp, telnet, FTP; 0 oops/div0). Covers the old T2/T3/T5; the vendor watchdog never started (T4). **Bug:** the new root password didn't work, the old one did: this unit's `/etc/config/passwd` has root's hash inline (`root:$1$…:`, the factory CONFIG has `root:x:`), and busybox login then never reads shadow. Fixed in setupd and `sd_update.sh` (root's passwd field set to `x`, §3.3). **Re-run 2026-10-30 with the fix and the sounds** (restore to stock via ak_update, then setup, from one reset): passwd rewritten to `root:x`, the new password works and the old one doesn't; both flashes 0/1280 retries; `/dev/mtd7` = `2f55bd2f…` = the card's build; ~2 min from stock boot to restart. |
 
+| T9 ✅ | **A second, factory-fresh camera of another hardware revision** (3215672.1, vendor firmware 6.2802.50.115, kernel `#5 Tue Sep 23 2025`; the first unit is 3215672.2, 6.2802.61.133, `#1 Fri Nov 14 2025`), no UART | **Passed 2026-10-30.** First run: detect said *backup only* (untested kernel), and the backup-only run saved all 8 partitions (verified, 2 s). Offline comparison of the two units: same sensor and sensor driver version, byte-identical WiFi and audio drivers, older ISP driver and encoder library (AKV V1.1.10 vs V1.1.12), every ioctl number ak_rtsp uses present in both; the IR LED is a DTB LED (`irled`) on GPIO 70 on the new unit. Second run with `ak_setup/allow_untested`: build, verify, flash 0/1280 retries, settings, restart. **The clean image runs on it:** joined WiFi, router reverse name `IPC-frontdoor`, AE converging (lum 56), IR-cut switching, **RTSP 15.2 fps / ~1.43 Mbps**, microphone audio on the L16 track, 0 oops/div0 in dmesg. This is the issue #2 approach (each unit builds its image from its own drivers) working on a second revision. |
+
 Watchdog single-open can also be confirmed directly on the clean image (optional, harmless):
 `exec 4>/dev/watchdog` from telnet while main.sh's feeder holds it should fail with
 "Device or resource busy".
 
 ## 5. Open questions
 
-1. ~~Settings for v1~~ WiFi + root password + telnet/FTP + device name (implemented). RTSP auth
-   (issue #6), static IP: later.
+1. ~~Settings for v1~~ WiFi + root password + telnet/FTP + device name + stream login
+   (implemented; the stream login is emulated-tested only). Static IP: later.
 2. ~~Stop the stock main app right away or before flashing?~~ It never starts (§3.2 stubs).
 3. ~~Rebuild hostapd reproducibly in the repo~~ Done (§1.4).
 4. ~~Captive-portal DNS?~~ Implemented (§3.3); in T7 the owner's phone joined, used the page and
@@ -580,7 +590,7 @@ and a full `build_clean_app.sh` run gives the same per-file MD5 list as edd036d2
 `wsl -u root bash tools/setup_mode/test_setupd_local.sh CARD_DIR` runs the real ARM setupd and
 mksquashfs under qemu-arm `-cpu arm926` (ARMv6+ instructions would trap) and `setup.sh` under
 busybox ash, against this unit's stock dump as the "camera" (mtdblock files as MTD, its APP as
-`/usr`, its CONFIG shadow). flash_tool and reboot are fakes. **57/57 pass (2026-10-30)** (47 before the passwd and sound checks were added):
+`/usr`, its CONFIG shadow). flash_tool and reboot are fakes. **64/64 pass (2026-10-30)** (47 before the passwd and sound checks, 57 before the stream-login checks):
 
 - detect: untested kernel → backup only with the reason; install refused; `allow_untested`
   works; missing WiFi driver → backup only. Bad form input rejected (password mismatch, short PSK).

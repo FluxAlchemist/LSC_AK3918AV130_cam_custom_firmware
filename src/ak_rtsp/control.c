@@ -9,6 +9,9 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <netinet/in.h>
 
 #include "ae.h"
@@ -16,6 +19,8 @@
 #include "isp.h"
 #include "control.h"
 #include "audio.h"
+#include "stream.h"
+#include "rtsp.h"
 
 #define CONTROL_PORT 8091
 
@@ -32,6 +37,19 @@ static int             g_client_fd = -1;
 static int             g_orig_stdout = -1; /* real stdout fd (serial console) */
 static int             g_log_pipe_r  = -1;
 
+/* The last LOG_RING_LINES log lines, for LOGTAIL on the local socket (the web
+ * UI polls it). g_log_seq counts every line ever logged; line k lives in
+ * slot k % LOG_RING_LINES while k > g_log_seq - LOG_RING_LINES. */
+#define LOG_RING_LINES 200
+#define LOG_RING_WIDTH 200
+static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
+static char            g_log_ring[LOG_RING_LINES][LOG_RING_WIDTH];
+static unsigned        g_log_seq;
+
+/* Commands from the TCP client and any number of local-socket clients run
+ * one at a time. */
+static pthread_mutex_t g_cmd_lock = PTHREAD_MUTEX_INITIALIZER;
+
 /* isp.saturation/contrast/brightness/sharpness — the isp_set_*() functions
  * (isp.c) are one-way (GET-modify-SET against the hardware, no getter for
  * "what did we last ask for"), so the logical -50..50 value the user set is
@@ -43,6 +61,9 @@ static int g_isp_saturation = 0;
 static int g_isp_contrast   = 0;
 static int g_isp_brightness = 0;
 static int g_isp_sharpness  = 0;
+
+/* Saved tuning (control_load_tuning): settings in the file, for LIST. */
+static int g_tune_saved;
 
 /* -------------------------------------------------------------------------
  * stdout tee — captures every printf in the whole binary (not just ae.c/
@@ -73,6 +94,10 @@ static void *log_pump(void *arg)
                 if (g_client_fd >= 0)
                     dprintf(g_client_fd, "LOG %s\n", line);
                 pthread_mutex_unlock(&g_client_lock);
+                pthread_mutex_lock(&g_log_lock);
+                snprintf(g_log_ring[g_log_seq % LOG_RING_LINES], LOG_RING_WIDTH, "%s", line);
+                g_log_seq++;
+                pthread_mutex_unlock(&g_log_lock);
                 line_len = 0;
             } else if (line_len < sizeof(line) - 1) {
                 line[line_len++] = c;
@@ -88,6 +113,11 @@ static void *log_pump(void *arg)
 /* Locked against g_client_lock — log_pump() also writes to this fd from a
  * different thread (async LOG lines); without a shared lock the two could
  * interleave mid-line on the socket. */
+/* fd REPLY_CAPTURE: the line goes to g_capture instead (saved tuning runs
+ * do_get/do_set that way, under g_cmd_lock). */
+#define REPLY_CAPTURE (-2)
+static char g_capture[256];
+
 static void reply(int fd, const char *fmt, ...)
 {
     char buf[256];
@@ -95,6 +125,7 @@ static void reply(int fd, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    if (fd == REPLY_CAPTURE) { memcpy(g_capture, buf, sizeof(buf)); return; }
     size_t len = strlen(buf);
     if (len < sizeof(buf) - 1) { buf[len] = '\n'; len++; }
     pthread_mutex_lock(&g_client_lock);
@@ -155,6 +186,7 @@ static void do_list(int fd)
      * cycle. Reported for visibility only. */
     reply(fd, "venc.minqp=28 (read-only)");
     reply(fd, "venc.maxqp=43 (read-only)");
+    reply(fd, "tune.saved=%d (read-only)", g_tune_saved);
     reply(fd, ".");
 }
 
@@ -191,6 +223,7 @@ static void do_get(int fd, const char *param)
     }
     else if (!strcmp(param, "venc.minqp"))            reply(fd, "venc.minqp=28 (read-only)");
     else if (!strcmp(param, "venc.maxqp"))            reply(fd, "venc.maxqp=43 (read-only)");
+    else if (!strcmp(param, "tune.saved"))            reply(fd, "tune.saved=%d (read-only)", g_tune_saved);
     else                                              reply(fd, "ERR unknown param %s", param);
 }
 
@@ -304,6 +337,131 @@ static void do_set(int fd, const char *param, const char *value)
     }
 }
 
+/* -------------------------------------------------------------------------
+ * Saved tuning: the defaults are what ak_rtsp starts with (compiled in, plus
+ * the APP partition's ISP conf); the file (TUNE_CONF, in the config
+ * partition) holds only the settings that differ from them, as name=value
+ * lines. Applied at start through do_set(), so a bad or stale line gets the
+ * usual range check and is skipped with a log line. Written only by SAVE,
+ * never by SET: sliders don't wear the flash.
+ * ------------------------------------------------------------------------- */
+static const char *const k_tune_keys[] = {
+    "ae.stable_range", "ae.hold_range", "ae.speed", "ae.exp_max", "ae.enabled",
+    "night.mode", "night.trigger_hw_exp", "night.day_hw_exp", "night.confirm_samples",
+    "night.lock_ms", "isp.saturation", "isp.contrast", "isp.brightness", "isp.sharpness",
+    "audio.mic_gain", "talk.gain", "talk.src", "talk.channels", "talk.periods", "talk.duplex",
+};
+#define TUNE_N (sizeof(k_tune_keys) / sizeof(k_tune_keys[0]))
+static char        g_tune_default[TUNE_N][32];
+static const char *g_tune_path = TUNE_CONF;
+
+static int tune_index(const char *name)
+{
+    for (size_t i = 0; i < TUNE_N; i++)
+        if (!strcmp(name, k_tune_keys[i])) return (int)i;
+    return -1;
+}
+
+/* Current value of a setting as do_get prints it. Caller holds g_cmd_lock. */
+static void tune_value(int i, char *out, size_t n)
+{
+    g_capture[0] = 0;
+    do_get(REPLY_CAPTURE, k_tune_keys[i]);
+    const char *eq = strchr(g_capture, '=');
+    snprintf(out, n, "%s", eq ? eq + 1 : "");
+}
+
+/* Sets one through do_set. 0 = OK, else the error is in g_capture. */
+static int tune_apply(const char *name, const char *value)
+{
+    g_capture[0] = 0;
+    do_set(REPLY_CAPTURE, name, value);
+    return strncmp(g_capture, "OK", 2) ? -1 : 0;
+}
+
+static int write_file_atomic(const char *path, const char *data, size_t n)
+{
+    char tmp[256], dir[256];
+    snprintf(tmp, sizeof(tmp), "%s.new", path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    int ok = write(fd, data, n) == (ssize_t)n && fsync(fd) == 0;
+    close(fd);
+    if (!ok || rename(tmp, path) < 0) { unlink(tmp); return -1; }
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *sl = strrchr(dir, '/');
+    if (sl) { *sl = 0; int d = open(*dir ? dir : "/", O_RDONLY); if (d >= 0) { fsync(d); close(d); } }
+    return 0;
+}
+
+/* SAVE: every setting that differs from its default into the file (none:
+ * the file goes). Caller holds g_cmd_lock. */
+static void tune_save(int fd)
+{
+    char data[2048], v[32];
+    int len = snprintf(data, sizeof(data), "# ak_rtsp tuning: settings that differ from the defaults (SAVE)\n");
+    int n = 0;
+    for (size_t i = 0; i < TUNE_N; i++) {
+        tune_value((int)i, v, sizeof(v));
+        if (!v[0] || !strcmp(v, g_tune_default[i])) continue;
+        len += snprintf(data + len, sizeof(data) - len, "%s=%s\n", k_tune_keys[i], v);
+        n++;
+    }
+    if (n == 0) {
+        if (unlink(g_tune_path) < 0 && errno != ENOENT) { reply(fd, "ERR cannot remove %s: %s", g_tune_path, strerror(errno)); return; }
+    } else if (write_file_atomic(g_tune_path, data, (size_t)len) < 0) {
+        reply(fd, "ERR cannot write %s: %s", g_tune_path, strerror(errno));
+        return;
+    }
+    sync();
+    g_tune_saved = n;
+    printf("[tune] saved %d setting(s) to %s\n", n, g_tune_path);
+    reply(fd, "OK saved %d", n);
+}
+
+/* RESET: the file goes, every setting back to its default. Caller holds g_cmd_lock. */
+static void tune_reset(int fd)
+{
+    if (unlink(g_tune_path) < 0 && errno != ENOENT) { reply(fd, "ERR cannot remove %s: %s", g_tune_path, strerror(errno)); return; }
+    sync();
+    g_tune_saved = 0;
+    char v[32];
+    int n = 0;
+    for (size_t i = 0; i < TUNE_N; i++) {
+        tune_value((int)i, v, sizeof(v));
+        if (!strcmp(v, g_tune_default[i])) continue;
+        if (tune_apply(k_tune_keys[i], g_tune_default[i]) == 0) n++;
+        else printf("[tune] reset %s=%s failed: %s\n", k_tune_keys[i], g_tune_default[i], g_capture);
+    }
+    printf("[tune] reset: %d setting(s) back to default, %s removed\n", n, g_tune_path);
+    reply(fd, "OK reset %d", n);
+}
+
+void control_load_tuning(const char *path)
+{
+    if (path) g_tune_path = path;
+    pthread_mutex_lock(&g_cmd_lock);
+    for (size_t i = 0; i < TUNE_N; i++) tune_value((int)i, g_tune_default[i], sizeof(g_tune_default[i]));
+    FILE *f = fopen(g_tune_path, "r");
+    if (f) {
+        char line[128];
+        int n = 0;
+        while (fgets(line, sizeof(line), f)) {
+            line[strcspn(line, "\r\n")] = 0;
+            char *eq = strchr(line, '=');
+            if (line[0] == '#' || !eq) continue;
+            *eq = 0;
+            if (tune_index(line) < 0) { printf("[tune] %s: unknown setting %s, skipped\n", g_tune_path, line); continue; }
+            if (tune_apply(line, eq + 1) == 0) n++;
+            else printf("[tune] %s: %s=%s skipped: %s\n", g_tune_path, line, eq + 1, g_capture);
+        }
+        fclose(f);
+        g_tune_saved = n;
+        printf("[tune] applied %d saved setting(s) from %s\n", n, g_tune_path);
+    }
+    pthread_mutex_unlock(&g_cmd_lock);
+}
+
 /* Blocking byte-at-a-time line reader — traffic on this protocol is tiny
  * (a human moving sliders), so simplicity wins over buffered-recv efficiency. */
 static int read_line(int fd, char *buf, size_t cap)
@@ -319,6 +477,57 @@ static int read_line(int fd, char *buf, size_t cap)
     }
 }
 
+/* LOGTAIL <seq>: every ring line numbered >= seq (as many as are still in
+ * the ring) as "L <n> <text>", then "." */
+static void do_logtail(int fd, const char *arg)
+{
+    unsigned from = arg ? (unsigned)strtoul(arg, NULL, 10) : 0;
+    char text[LOG_RING_WIDTH];
+    for (;;) {
+        pthread_mutex_lock(&g_log_lock);
+        unsigned seq = g_log_seq, oldest = seq > LOG_RING_LINES ? seq - LOG_RING_LINES : 0;
+        if (from < oldest) from = oldest;
+        int have = from < seq;
+        if (have) memcpy(text, g_log_ring[from % LOG_RING_LINES], sizeof(text));
+        pthread_mutex_unlock(&g_log_lock);
+        if (!have) break;
+        reply(fd, "L %u %s", from, text);
+        from++;
+    }
+    reply(fd, ".");
+}
+
+/* One command line. LOGTAIL only on the local socket: TCP clients already get
+ * every line pushed as "LOG ...". */
+static void run_command(int fd, char *line, int local)
+{
+    char *cmd = strtok(line, " ");
+    if (!cmd) return;
+
+    pthread_mutex_lock(&g_cmd_lock);
+    if (!strcasecmp(cmd, "LIST")) {
+        do_list(fd);
+    } else if (!strcasecmp(cmd, "GET")) {
+        char *param = strtok(NULL, " ");
+        if (!param) reply(fd, "ERR GET requires a param name");
+        else do_get(fd, param);
+    } else if (!strcasecmp(cmd, "SET")) {
+        char *param = strtok(NULL, " ");
+        char *value = strtok(NULL, " ");
+        if (!param || !value) reply(fd, "ERR SET requires param and value");
+        else do_set(fd, param, value);
+    } else if (!strcasecmp(cmd, "SAVE")) {
+        tune_save(fd);
+    } else if (!strcasecmp(cmd, "RESET")) {
+        tune_reset(fd);
+    } else if (local && !strcasecmp(cmd, "LOGTAIL")) {
+        do_logtail(fd, strtok(NULL, " "));
+    } else {
+        reply(fd, "ERR unknown command %s", cmd);
+    }
+    pthread_mutex_unlock(&g_cmd_lock);
+}
+
 static void handle_control_client(int fd)
 {
     char line[256];
@@ -326,25 +535,175 @@ static void handle_control_client(int fd)
         int n = read_line(fd, line, sizeof(line));
         if (n < 0) return;
         if (n == 0) continue;
-
-        char *cmd = strtok(line, " ");
-        if (!cmd) continue;
-
-        if (!strcasecmp(cmd, "LIST")) {
-            do_list(fd);
-        } else if (!strcasecmp(cmd, "GET")) {
-            char *param = strtok(NULL, " ");
-            if (!param) { reply(fd, "ERR GET requires a param name"); continue; }
-            do_get(fd, param);
-        } else if (!strcasecmp(cmd, "SET")) {
-            char *param = strtok(NULL, " ");
-            char *value = strtok(NULL, " ");
-            if (!param || !value) { reply(fd, "ERR SET requires param and value"); continue; }
-            do_set(fd, param, value);
-        } else {
-            reply(fd, "ERR unknown command %s", cmd);
-        }
+        run_command(fd, line, 0);
     }
+}
+
+/* -------------------------------------------------------------------------
+ * Local control socket (CONTROL_LOCAL_SOCK): same commands plus LOGTAIL, no
+ * pushed LOG lines, any number of clients (one thread each). Only processes
+ * on the camera can reach it, so it needs no login: the web UI (webd) is
+ * the one that authenticates people.
+ * ------------------------------------------------------------------------- */
+/* VIDEO: from the newest I-frame in stream.c's ring on, every frame as
+ * "F <seq> <len> <ts_ms> <idr>\n" + <len> bytes of Annex-B H.264, until the
+ * reader goes away. A reader that falls behind skips to the newest I-frame
+ * (the seq jumps). AV: the same, plus every mic period from now on as
+ * "A <sample_pos> <bytes>\n" + 16-bit little-endian PCM (8 kHz mono);
+ * sample_pos counts mic samples, so a jump means periods were skipped. At
+ * most LOCAL_VIDEO_MAX readers of either kind at once; the web interface's
+ * live view is the user. Runs outside g_cmd_lock: it never ends on its own. */
+#define LOCAL_VIDEO_MAX 2
+static pthread_mutex_t g_video_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_video_readers;
+
+static int write_full(int fd, const void *p, size_t n)
+{
+    const char *c = p;
+    while (n) {
+        ssize_t w = write(fd, c, n);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        c += w; n -= w;
+    }
+    return 0;
+}
+
+static void do_video(int fd, int with_audio)
+{
+    pthread_mutex_lock(&g_video_lock);
+    int ok = g_video_readers < LOCAL_VIDEO_MAX;
+    if (ok) g_video_readers++;
+    pthread_mutex_unlock(&g_video_lock);
+    if (!ok) { reply(fd, "ERR %d video readers already", LOCAL_VIDEO_MAX); return; }
+
+    struct timeval tv = { 5, 0 };      /* a reader stuck for 5 s is gone */
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    printf("[control] video reader started%s\n", with_audio ? " (with audio)" : "");
+    uint32_t seq = stream_video_last_idr(), aseq = stream_audio_next();
+    uint8_t *buf = NULL;
+    size_t cap = 0;
+    stream_frame_t f;
+    int16_t pcm[AUDIO_PERIOD_SAMPLES];
+    for (;;) {
+        int sent = 0;
+        size_t n;
+        uint64_t pos;
+        int r;
+        while (with_audio && (r = stream_audio_get(&aseq, pcm, AUDIO_PERIOD_SAMPLES, &n, &pos)) != 0) {
+            if (r == 2) continue;
+            char hdr[48];
+            int hl = snprintf(hdr, sizeof(hdr), "A %llu %u\n", (unsigned long long)pos,
+                              (unsigned)(n * sizeof(int16_t)));
+            if (write_full(fd, hdr, hl) < 0 || write_full(fd, pcm, n * sizeof(int16_t)) < 0) goto out;
+            sent = 1;
+        }
+        r = stream_video_get(&seq, &buf, &cap, &f);
+        if (r == 2) continue;
+        if (r == 1) {
+            char hdr[80];
+            int hl = snprintf(hdr, sizeof(hdr), "F %u %u %llu %d\n", f.seq, f.len,
+                              (unsigned long long)f.ts_ms, f.idr);
+            if (write_full(fd, hdr, hl) < 0 || write_full(fd, buf, f.len) < 0) break;
+            sent = 1;
+        }
+        if (!sent) usleep(10000);
+    }
+out:
+    free(buf);
+    pthread_mutex_lock(&g_video_lock);
+    g_video_readers--;
+    pthread_mutex_unlock(&g_video_lock);
+    printf("[control] video reader stopped\n");
+}
+
+/* TALK: the speaker for the web interface's Talk button. Answers "OK" (the
+ * speaker is this connection's until it closes) or "ERR busy" (an RTSP
+ * backchannel or another TALK has it: rtsp_talk_acquire, one talker at a
+ * time). Then reads "T <len>\n" + <len> bytes of G.711 u-law, 8 kHz mono,
+ * until the connection closes; audio.c stops the speaker after a second
+ * without audio. */
+#define TALK_MAX_CHUNK 8000
+static void do_talk(int fd)
+{
+    char me = 0;                       /* its address: this connection as talker */
+    if (rtsp_talk_acquire(&me) != 0) {
+        printf("[talk] web talk refused: another client is talking\n");
+        reply(fd, "ERR busy");
+        return;
+    }
+    reply(fd, "OK");
+    printf("[talk] web talk started\n");
+    uint8_t *data = malloc(TALK_MAX_CHUNK);
+    char line[64];
+    size_t total = 0;
+    const char *why = "closed";
+    errno = 0;
+    while (data && read_line(fd, line, sizeof(line)) >= 0) {
+        unsigned len;
+        if (sscanf(line, "T %u", &len) != 1 || len > TALK_MAX_CHUNK) { why = "bad chunk header"; break; }
+        size_t got = 0;
+        while (got < len) {
+            ssize_t r = recv(fd, data + got, len - got, 0);
+            if (r <= 0) { why = r ? strerror(errno) : "closed mid-chunk"; goto out; }
+            got += (size_t)r;
+        }
+        audio_talk_push_g711(data, len, 0);
+        total += len;
+    }
+    if (!strcmp(why, "closed") && errno) why = strerror(errno);
+out:
+    free(data);
+    rtsp_talk_release(&me);
+    printf("[talk] web talk stopped (%.1f s of audio, %s)\n", total / 8000.0, why);
+}
+
+static void *local_client_thread(void *arg)
+{
+    int fd = (int)(intptr_t)arg;
+    char line[256];
+    while (read_line(fd, line, sizeof(line)) >= 0) {
+        if (!strcasecmp(line, "VIDEO")) { do_video(fd, 0); break; }
+        if (!strcasecmp(line, "AV"))    { do_video(fd, 1); break; }
+        if (!strcasecmp(line, "TALK"))  { do_talk(fd); break; }
+        if (line[0]) run_command(fd, line, 1);
+    }
+    close(fd);
+    return NULL;
+}
+
+static void *local_accept_loop(void *arg)
+{
+    (void)arg;
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s < 0) { perror("[control] local socket"); return NULL; }
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof(a));
+    a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof(a.sun_path), "%s", CONTROL_LOCAL_SOCK);
+    unlink(CONTROL_LOCAL_SOCK);
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(s, 4) < 0) {
+        perror("[control] local bind/listen"); close(s); return NULL;
+    }
+    chmod(CONTROL_LOCAL_SOCK, 0600);
+    printf("[control] local control socket %s\n", CONTROL_LOCAL_SOCK);
+
+    while (g_control_running) {
+        int fd = accept(s, NULL, NULL);
+        if (fd < 0) { if (errno == EINTR) continue; break; }
+        /* a stuck client must not pin a thread forever */
+        struct timeval tv = { 30, 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        pthread_t t;
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&at, 64 * 1024);
+        if (pthread_create(&t, &at, local_client_thread, (void *)(intptr_t)fd) != 0) close(fd);
+        pthread_attr_destroy(&at);
+    }
+    close(s);
+    return NULL;
 }
 
 static void *control_accept_loop(void *arg)
@@ -422,6 +781,11 @@ int control_start(void)
         g_control_running = 0;
         return -1;
     }
+    pthread_t local_tid;
+    if (pthread_create(&local_tid, NULL, local_accept_loop, NULL) == 0)
+        pthread_detach(local_tid);
+    else
+        perror("[control] local pthread_create");   /* non-fatal: :8091 still works */
     return 0;
 }
 

@@ -58,6 +58,8 @@ tr -d '\r' < "$HERE/main.sh" > payload/sbin/main.sh
 tr -d '\r' < "$HERE/sd_update.sh" > payload/sbin/sd_update.sh
 cp "$AKRTSP" payload/bin/ak_rtsp
 cp "$FLASH_TOOL" payload/bin/flash_tool
+WEBD="${WEBD:-$REPO/src/webd/webd}"     # WEBD=none: image without the web interface
+if [ "$WEBD" != none ]; then cp "$WEBD" payload/bin/webd; echo "webd: $WEBD $(md5sum < "$WEBD" | cut -d' ' -f1)"; fi
 echo "flash_tool: $FLASH_TOOL $(md5sum < "$FLASH_TOOL" | cut -d' ' -f1)"
 tr -d '\r' < "$HERE/assemble_app.sh" > assemble_app.sh
 sh assemble_app.sh stock payload new

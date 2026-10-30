@@ -68,10 +68,14 @@ namespace serial_console_dotnet.Controls
             _fileTransfer = transfer;
         }
 
-        public void SetFtpCredentials(string username, string password)
+        /// <summary>The terminal tab's telnet login, read at each transfer (FTP on the
+        /// camera uses the same root account), so an edit in the tab applies at once.</summary>
+        public Func<(string username, string password)>? CredentialsProvider { get; set; }
+
+        private (string username, string password) GetCredentials()
         {
-            FtpUsernameTextBox.Text = string.IsNullOrEmpty(username) ? "root" : username;
-            FtpPasswordBox.Password = password ?? "";
+            var (u, p) = CredentialsProvider?.Invoke() ?? ("root", "");
+            return (string.IsNullOrEmpty(u) ? "root" : u, p ?? "");
         }
 
         public async Task ShowAsync(string initialPath)
@@ -360,8 +364,7 @@ namespace serial_console_dotnet.Controls
 
             bool useFtp = true;
             string host = _connectionService.RemoteIp ?? "192.168.1.1";
-            string username = FtpUsernameTextBox.Text;
-            string password = FtpPasswordBox.Password;
+            var (username, password) = GetCredentials();
 
             SetTransferringState(true);
 
@@ -858,8 +861,7 @@ namespace serial_console_dotnet.Controls
 
             bool useFtp = true;
             string host = _connectionService.RemoteIp ?? "192.168.1.1";
-            string username = FtpUsernameTextBox.Text;
-            string password = FtpPasswordBox.Password;
+            var (username, password) = GetCredentials();
 
             SetTransferringState(true);
             SetStatus("Uploading dropped items...");
@@ -1019,18 +1021,6 @@ namespace serial_console_dotnet.Controls
             DownloadSelectedItemsAsync();
         }
 
-        private void ToggleCredentialsBtn_Click(object sender, RoutedEventArgs e)
-        {
-            if (FtpSettingsPanel.Visibility == Visibility.Visible)
-            {
-                FtpSettingsPanel.Visibility = Visibility.Collapsed;
-            }
-            else
-            {
-                FtpSettingsPanel.Visibility = Visibility.Visible;
-            }
-        }
-
         private void Contents_AddToFavoritesRequested(ExplorerItem item)
         {
             if (item == null || !item.IsDirectory) return;
@@ -1052,8 +1042,7 @@ namespace serial_console_dotnet.Controls
             {
                 hostIp = host.Substring(0, colon);
             }
-            string username = FtpUsernameTextBox.Text;
-            string password = FtpPasswordBox.Password;
+            var (username, password) = GetCredentials();
 
             string remotePath = _currentPath.EndsWith("/") ? _currentPath + item.Name : _currentPath + "/" + item.Name;
             string tempPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), item.Name);

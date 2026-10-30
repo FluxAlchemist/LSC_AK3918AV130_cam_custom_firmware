@@ -46,15 +46,20 @@ namespace serial_console_dotnet.Services
         private uint _timestamp;
         private readonly uint _ssrc = (uint)Random.Shared.Next();
 
+        // RTSP Digest login (ak_rtsp's rtsp_user/rtsp_ha1). Empty user = none.
+        private string _user = "", _password = "";
+        private string? _realm, _nonce;
+
         public bool IsActive { get; private set; }
 
         /// <summary>Opens the mic and the backchannel session. Throws on
         /// failure (after cleaning up).</summary>
-        public async Task StartAsync(string host, int rtspPort = 554)
+        public async Task StartAsync(string host, string user = "", string password = "", int rtspPort = 554)
         {
             if (IsActive) return;
             IsActive = true;
             _url = $"rtsp://{host}:{rtspPort}/";
+            _user = user; _password = password; _realm = _nonce = null;
             _cseq = 0; _seq = 0; _timestamp = 0; _session = null; _playing = false;
             lock (_lock) { _pending.Clear(); _sampleBuf.Clear(); }
 
@@ -109,7 +114,8 @@ namespace serial_console_dotnet.Services
                 {
                     if (_stream != null && _session != null)
                     {
-                        var req = $"TEARDOWN {_url} RTSP/1.0\r\nCSeq: {++_cseq}\r\nSession: {_session}\r\n\r\n";
+                        var req = $"TEARDOWN {_url} RTSP/1.0\r\nCSeq: {++_cseq}\r\nSession: {_session}\r\n" +
+                                  AuthHeader("TEARDOWN", _url) + "\r\n";
                         var b = Encoding.ASCII.GetBytes(req);
                         _stream.Write(b, 0, b.Length);
                     }
@@ -147,26 +153,57 @@ namespace serial_console_dotnet.Services
             _stream.ReadTimeout = Timeout.Infinite;
         }
 
+        /// <summary>Digest Authorization header (RFC 2617, MD5, no qop: what
+        /// ak_rtsp offers) once a 401 has given us realm + nonce, else "".</summary>
+        private string AuthHeader(string method, string uri)
+        {
+            if (_nonce == null || _user.Length == 0) return "";
+            static string Md5(string s) =>
+                Convert.ToHexString(System.Security.Cryptography.MD5.HashData(Encoding.UTF8.GetBytes(s))).ToLowerInvariant();
+            var response = Md5($"{Md5($"{_user}:{_realm}:{_password}")}:{_nonce}:{Md5($"{method}:{uri}")}");
+            return $"Authorization: Digest username=\"{_user}\", realm=\"{_realm}\", nonce=\"{_nonce}\", " +
+                   $"uri=\"{uri}\", response=\"{response}\"\r\n";
+        }
+
         /// <summary>Sends one RTSP request and reads the reply (headers + body).
+        /// A 401 with a Digest challenge is answered once with the login.
         /// Interleaved '$' frames can't arrive before PLAY, so a plain
         /// byte-wise header read is enough here.</summary>
-        private (string head, string body) Request(string method, string uri, string extra)
+        private (string head, string body) Request(string method, string uri, string extra, bool retried = false)
         {
-            var req = $"{method} {uri} RTSP/1.0\r\nCSeq: {++_cseq}\r\n{extra}\r\n";
+            var req = $"{method} {uri} RTSP/1.0\r\nCSeq: {++_cseq}\r\n{AuthHeader(method, uri)}{extra}\r\n";
             var b = Encoding.ASCII.GetBytes(req);
             _stream!.Write(b, 0, b.Length);
 
+            var (h, body) = ReadReply(method);
+            var status = h.Split("\r\n")[0];
+            if (status.Contains(" 401 "))
+            {
+                var ch = Regex.Match(h, @"WWW-Authenticate:\s*Digest\s+([^\r\n]*)", RegexOptions.IgnoreCase);
+                if (_user.Length == 0)
+                    throw new Exception($"{method}: the camera wants a stream user/password");
+                if (!ch.Success || retried)
+                    throw new Exception($"{method}: stream user/password not accepted");
+                _realm = Regex.Match(ch.Groups[1].Value, "realm=\"([^\"]*)\"").Groups[1].Value;
+                _nonce = Regex.Match(ch.Groups[1].Value, "nonce=\"([^\"]*)\"").Groups[1].Value;
+                return Request(method, uri, extra, true);
+            }
+            if (!status.Contains(" 200 "))
+                throw new Exception($"{method}: {status}");
+            return (h, body);
+        }
+
+        private (string head, string body) ReadReply(string method)
+        {
+            var s = _stream!;
             var head = new StringBuilder();
             while (!head.ToString().EndsWith("\r\n\r\n"))
             {
-                int c = _stream.ReadByte();
+                int c = s.ReadByte();
                 if (c < 0) throw new Exception($"{method}: connection closed");
                 head.Append((char)c);
             }
             var h = head.ToString();
-            var status = h.Split("\r\n")[0];
-            if (!status.Contains(" 200 "))
-                throw new Exception($"{method}: {status}");
 
             string body = "";
             var cl = Regex.Match(h, @"Content-Length:\s*(\d+)", RegexOptions.IgnoreCase);
@@ -176,7 +213,7 @@ namespace serial_console_dotnet.Services
                 int got = 0;
                 while (got < buf.Length)
                 {
-                    int n = _stream.Read(buf, got, buf.Length - got);
+                    int n = s.Read(buf, got, buf.Length - got);
                     if (n <= 0) throw new Exception($"{method}: body truncated");
                     got += n;
                 }

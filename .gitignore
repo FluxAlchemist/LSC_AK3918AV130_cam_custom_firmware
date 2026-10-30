@@ -36,6 +36,8 @@
 /src/ak_rtsp/flash_tool
 /src/ak_rtsp/isp_dump
 /src/ak_rtsp/patch_div0
+/src/ak_rtsp/test_rtsp_auth
+/src/ak_rtsp/test_rtsp_host
 *.stripped
 
 # IDE & Build Artifacts
@@ -69,3 +71,6 @@ private/
 
 # SD-card setup mode build workspace (sources, toolchain, outputs)
 /tools/setup_mode/build/
+/src/webd/webd
+/src/webd/webd_host
+/src/webd/build/

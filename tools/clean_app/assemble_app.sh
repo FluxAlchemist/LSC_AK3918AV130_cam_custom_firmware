@@ -69,4 +69,10 @@ for f in sbin/main.sh sbin/sd_update.sh bin/ak_rtsp bin/flash_tool; do
     cp "$P/$f" "$N/$f" || fail "cp payload $f"
     chmod 0755 "$N/$f"
 done
+# optional: payloads made before the web interface have no webd
+for f in bin/webd; do
+    [ -f "$P/$f" ] || continue
+    cp "$P/$f" "$N/$f" || fail "cp payload $f"
+    chmod 0755 "$N/$f"
+done
 echo "assembled $N"

@@ -72,8 +72,9 @@ cp "$S/mksquashfs" "$OUT/mksquashfs"
 D="$SRC/setupd"
 mkdir -p "$D"
 (cd "$HERE/setupd" && xxd -i page.html) > "$D/page.h"
-$CC -std=gnu99 -Os -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -I"$D" -o "$OUT/setupd" \
-    "$HERE/setupd/setupd.c" "$ATOM" -lm -static -s
+AKR="$HERE/../../src/ak_rtsp"   # md5.c: the same MD5 ak_rtsp checks the stream login with
+$CC -std=gnu99 -Os -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -I"$D" -I"$AKR" \
+    -o "$OUT/setupd" "$HERE/setupd/setupd.c" "$AKR/md5.c" "$ATOM" -lm -static -s
 
 for p in mksquashfs setupd; do
     (cd "$OUT" && md5sum "$p" > "$p.md5")

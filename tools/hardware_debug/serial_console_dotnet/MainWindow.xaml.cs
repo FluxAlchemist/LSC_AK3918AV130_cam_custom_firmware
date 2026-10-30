@@ -116,6 +116,15 @@ namespace serial_console_dotnet
             TuningViewModel.SpecialLineReceived += (msg, lvl) => TuningLogTerminal.AppendSpecialLine(msg, lvl);
             TuningLogTerminal.SetTitle("Camera Debug Log");
 
+            // Saved stream login; the boxes' change handlers copy it into the ViewModel.
+            try
+            {
+                var saved = Services.SettingsService.Load();
+                RtspUserBox.Text = saved.RtspUser;
+                RtspPasswordBox.Password = saved.RtspPassword;
+            }
+            catch { }
+
             // Push-to-talk: Button marks pointer events handled for its own
             // Click logic, so listen with handledEventsToo. The button captures
             // the pointer on press, so release fires here even off the button;
@@ -262,6 +271,32 @@ namespace serial_console_dotnet
             if (!TuningViewModel.IsTalking) return;
             TuningViewModel.StopTalk();
             RestartPreview();
+        }
+
+        // Stream login: set from the controls' own events (no TwoWay x:Bind on
+        // PasswordBox.Password), read straight off the sender.
+        private void RtspUserBox_TextChanged(object sender, TextChangedEventArgs e) =>
+            TuningViewModel.RtspUser = ((TextBox)sender).Text.Trim();
+
+        private void RtspPasswordBox_PasswordChanged(object sender, RoutedEventArgs e) =>
+            TuningViewModel.RtspPassword = ((PasswordBox)sender).Password;
+
+        /// <summary>Saves the login, and retries the preview with it when it was
+        /// typed after connecting.</summary>
+        private void RtspLogin_LostFocus(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                var settings = Services.SettingsService.Load();
+                if (settings.RtspUser != TuningViewModel.RtspUser || settings.RtspPassword != TuningViewModel.RtspPassword)
+                {
+                    settings.RtspUser = TuningViewModel.RtspUser;
+                    settings.RtspPassword = TuningViewModel.RtspPassword;
+                    Services.SettingsService.Save(settings);
+                }
+            }
+            catch { }
+            if (!TuningViewModel.IsTalking) RestartPreview();
         }
 
         private void RestartPreview()

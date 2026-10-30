@@ -69,5 +69,11 @@ dotnet run -c Release
 The control server uses a simple ASCII text protocol:
 - `LIST` — Lists all current parameters and values (`name=value`).
 - `GET <param>` — Queries a single parameter value.
-- `SET <param> <value>` — Updates a parameter live without requiring a camera restart.
+- `SET <param> <value>` — Updates a parameter live without requiring a camera restart (not kept).
+- `SAVE` — Keeps the current tuning across restarts: every writable parameter that differs from
+  its default is written to `/etc/config/ak_rtsp_tune.conf` (`name=value` lines), which
+  `ak_rtsp` applies at start. Answers `OK saved <n>`; nothing changed = the file is removed.
+- `RESET` — Removes that file and sets every parameter back to its default (`OK reset <n>`).
+  `tune.saved=<n> (read-only)` in `LIST` says how many saved settings are in use. With no
+  network access, an empty `ak_update/reset_tuning` on the SD card removes the file at boot.
 - `LOG <message>` — Real-time asynchronous stdout logs pushed from the firmware to the desktop app.

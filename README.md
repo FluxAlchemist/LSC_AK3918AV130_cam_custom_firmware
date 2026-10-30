@@ -59,14 +59,16 @@ This project completely removes the proprietary Tuya cloud agent (`anyka_ipc`) a
   (see above) rather than tracking scene color temperature dynamically. In practice, the stock
   Tuya firmware doesn't appear to do dynamic AWB either in the scenes tested so far, so this may
   not be a real functional gap — but it's worth knowing if your lighting varies a lot.
-- **Two-way audio (speaker output) is experimental and not yet hardware-verified in this
-  repo.** `ak_rtsp` offers an ONVIF audio backchannel (G.711 PCMA/PCMU) to clients that ask for
-  it, which go2rtc does by default, so Home Assistant/Frigate "talk" works through it. The
-  playback ioctl sequence replays stock `anyka_ipc`'s captured one, and a near-identical
-  implementation has been reported working by a user in issue #2. Speaker routing, gain,
+- **Two-way audio (speaker output) only through an ONVIF backchannel client.** `ak_rtsp`
+  offers the backchannel (G.711 PCMA/PCMU) to clients that ask for it, which go2rtc does by
+  default, so Home Assistant/Frigate "talk" works through it (hardware-tested through go2rtc).
+  The playback ioctl sequence replays stock `anyka_ipc`'s captured one. Speaker routing, gain,
   channel count and buffer depth are live-tunable over the :8091 control port (`talk.*`) if
   your unit needs different values. Plain players (VLC, ffplay) never see the extra track.
   See [Camera & Audio Pipeline](docs/camera_and_audio_pipeline.md#5-two-way-audio-talkback).
+- **The :8091 control/log port has no authentication.** It can change ISP and audio settings
+  and play audio on the speaker; keep the camera on a trusted network. (RTSP itself can require
+  a password, see [RTSP Stream URLs](#rtsp-stream-urls).)
 
 ---
 
@@ -171,13 +173,72 @@ The custom `ak_rtsp` server is **path-agnostic** (it serves the 1080p video + au
 
 *(Note: `rtsp://<camera-ip>:554/main_ch` was the legacy path used by the original Tuya firmware, which continues to work seamlessly).*
 
-`ak_rtsp` serves **one RTSP client at a time**. To feed several consumers (Home Assistant,
-Frigate, a viewer), put [go2rtc](https://github.com/AlexxIT/go2rtc) in front of it and let it
-fan the stream out. go2rtc also picks up the two-way audio backchannel automatically:
+**Stream password (optional).** With `rtsp_user=` and `rtsp_ha1=` in
+`/etc/config/ak_setup.conf`, `ak_rtsp` requires RTSP **Digest** authentication (RFC 2617, MD5)
+for everything except `OPTIONS`, including the talkback backchannel. Clients take the
+credentials in the URL: `rtsp://<user>:<password>@<camera-ip>:554/`. `rtsp_ha1` is
+`md5("<user>:IPCamera:<password>")`, so the password itself is not stored:
+```bash
+printf '%s' 'viewer:IPCamera:my password' | md5sum   # -> rtsp_ha1=...
+```
+Basic authentication is not offered (it would send the password in clear on every request).
+Without `rtsp_user` the stream is open, as before. A wrong password is answered after 1 s, and
+the connection is closed after 5 wrong attempts or 20 s without logging in (client slots are
+few, so a stranger can't hold one). `ak_rtsp` reads the file when it starts.
+
+`ak_rtsp` serves **up to 4 RTSP clients at once** (a 5th gets `503`): one thread reads each
+frame from the encoder once into a RAM ring, and every client sends from there at its own pace,
+so a slow or stalled client doesn't hold up the others (it skips to the next I-frame, or is
+dropped when its connection stalls for 3 s). Each client costs about 2 % CPU and 1.5 Mbps of
+WiFi (unit 1: 4 clients at 15 fps each, ak_rtsp at ~10 % CPU). Talkback is one client at a time
+(one speaker; a second backchannel SETUP gets `503`). For more consumers, put
+[go2rtc](https://github.com/AlexxIT/go2rtc) in front and let it fan the stream out; it also picks
+up the two-way audio backchannel automatically:
 ```yaml
 streams:
   lsc_cam: rtsp://<camera-ip>:554/
 ```
+
+## Web Interface
+
+The clean image runs a small web interface on **port 80** (`http://<camera-ip>/`) and **443**
+(`https://<camera-ip>/`). Log in with the camera's root password (the one Telnet/FTP use). Tabs:
+
+- **Status**: uptime, memory, load, WiFi signal, stream server state and CPU, RTSP clients, SD card.
+- **Live & image**: the live video with sound (press Start; Sound on/off, **Talk**, Screenshot,
+  which saves a full-size PNG through the share sheet on a phone, and Fullscreen) next to the
+  tuning controls: auto exposure, brightness/contrast/saturation/sharpness, day/night
+  thresholds, mic and speaker gain (the same parameters as the PC tuning tab). Changes apply at
+  once; **Save on camera** keeps them across restarts (the settings that differ from the
+  defaults go to `/etc/config/ak_rtsp_tune.conf`), **Reset to defaults** removes them.
+  **Export/Import** stores the tuning values in a JSON file and sets them from one.
+- **Network**: device name, WiFi. **Access**: stream login, root password, Telnet/FTP.
+  These write `/etc/config` and apply after a restart (the root password at once).
+- **Log**: `ak_rtsp`'s log, live. **System**: restart.
+
+The live view is the H.264 stream itself, repackaged as fragmented MP4 and sent over a
+WebSocket to the browser's Media Source Extensions (no transcoding on the camera; about a
+second behind). Sound is the mic's raw 8 kHz PCM, played with Web Audio. It works in current
+Chrome/Edge/Firefox/Safari, on Android and on iPhone (iOS 17.1+). Up to 2 viewers at once,
+next to the RTSP clients.
+
+**Talk** (tap on, tap off) sends your microphone to the camera's speaker as G.711. Browsers
+only give a page the microphone over HTTPS, so use the `https://` address: the camera makes
+its own self-signed certificate on first start (`/etc/config/webd_tls.*`, a new one when the
+device name or address changes), so the browser warns once. On Android the browser app also
+needs Android's microphone permission. One talker at a time: while someone talks (web or an
+RTSP backchannel such as go2rtc), the others are refused. While the speaker plays, the
+camera's mic is muted (`talk.duplex=0`), so the sound you receive pauses.
+
+HTTPS is `webd tls`: a TLS front (BearSSL; TLS 1.2, ChaCha20-Poly1305 preferred) that hands
+every connection to `webd` on :80, ~65 ms per handshake on unit 1; connections are kept alive.
+
+`webd` (`src/webd/`) runs at `nice 10`, so it can't take CPU from the stream: on unit 1, 53
+requests/s for 28 s left the stream at its normal rate. It talks to `ak_rtsp` over a local
+socket (`/tmp/ak_rtsp.sock`), not the :8091 port, so the PC tuning app keeps working next to
+it. Sessions are a random cookie (HttpOnly, SameSite=Strict, 1 h idle); wrong passwords lock
+logins for 1 s, 30 s after 5 in a row. Use it on your own network.
+`web=0` in `/etc/config/ak_setup.conf` turns it off.
 
 ---
 
@@ -194,6 +255,7 @@ streams:
 │   └── sd_card_ap_setup.md              # SD-card phone setup: design, findings, test results
 ├── images/                              # Hardware photographs and diagrams
 ├── src/
+│   ├── webd/                            # Web interface (port 80): webd.c + page.html
 │   └── ak_rtsp/                         # Standalone C RTSP server & flash_tool source
 │       ├── Makefile                     # Cross-compilation Makefile (Zig / Anyka GCC)
 │       ├── build_firmware.sh            # Patches your own app_extracted/ dump & repacks squashfs
@@ -239,6 +301,7 @@ via FetchContent — you only need the *configure* step, not a full build:
 cd src
 git clone https://github.com/OpenIPC/smolrtsp.git
 cd smolrtsp
+git checkout 2882cbe   # the version ak_rtsp is built and tested with (includes the #58 parser fix)
 cmake -S . -B build   # populates build/_deps/{slice99,datatype99,interface99,metalang99}-src
 ```
 
@@ -290,6 +353,13 @@ You can cross-compile using [Zig](https://ziglang.org/) without needing complex 
 ```powershell
 cd src/ak_rtsp
 make CC="zig cc -target arm-linux-musleabi -mcpu=arm926ej_s -static"
+```
+
+### Compiling `webd` (web interface)
+```powershell
+cd src/webd
+wsl bash build_bearssl.sh   # once: pinned BearSSL 0.6 for the HTTPS front (build/out/*/libbearssl.a)
+make          # webd for the camera; `make test-host` + `python3 tools/webd_test.py` (WSL) tests it on the PC
 ```
 
 ### Compiling `flash_tool`

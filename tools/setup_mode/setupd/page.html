@@ -88,6 +88,13 @@ button.sm{flex:none;font-size:13px;font-weight:600;padding:6px 10px}
 <label for="rootpw2">Camera password again</label>
 <input type="password" id="rootpw2" name="rootpw2" maxlength="64" autocapitalize="off" autocorrect="off" spellcheck="false" required>
 <p class="hint">At least 6 characters. Used for Telnet and FTP.</p>
+<label for="rtsp_user">Stream user name (optional)</label>
+<input type="text" id="rtsp_user" name="rtsp_user" maxlength="32" pattern="[A-Za-z0-9._\-]+" autocapitalize="off" autocorrect="off" spellcheck="false">
+<label for="rtsp_pw">Stream password</label>
+<input type="password" id="rtsp_pw" name="rtsp_pw" maxlength="64" autocapitalize="off" autocorrect="off" spellcheck="false">
+<label for="rtsp_pw2">Stream password again</label>
+<input type="password" id="rtsp_pw2" name="rtsp_pw2" maxlength="64" autocapitalize="off" autocorrect="off" spellcheck="false">
+<p class="hint">For the video stream and talkback: <b>rtsp://user:password@camera/</b>. At least 6 characters, no spaces or <b>: @ / ? # %</b>. Leave both empty for a stream without password.</p>
 <label class="check"><input type="checkbox" name="telnet" value="1" checked> Enable Telnet (port 23)</label>
 <label class="check"><input type="checkbox" name="ftp" value="1" checked> Enable FTP (port 21)</label>
 <p class="hint" id="mgmtwarn"></p>
@@ -159,7 +166,7 @@ function render(){
   $("bb").parentNode.classList.toggle("hide",!s.can.backup);
   $("formtitle").textContent=s.phase==="failed"?"Change settings and start over":"Settings";
   if(show&&formShown!==true&&s.settings.set){$("ssid").value=s.settings.ssid;
-    $("hostname").value=(s.settings.hostname||"").replace(/^IPC-/,"")}
+    $("hostname").value=(s.settings.hostname||"").replace(/^IPC-/,"");$("rtsp_user").value=s.settings.rtsp_user||""}
   formShown=show;
 
   var started=s.steps.some(function(x){return x.state!=="pending"})||s.phase==="restoring"||s.phase==="restored";
@@ -219,11 +226,12 @@ $("f").addEventListener("submit",function(ev){
   if($("rootpw").value!==$("rootpw2").value){alert("The two camera passwords differ.");return}
   var ps=$("psk").value;
   if(ps&&(ps.length<8||ps.length>63)){alert("The WiFi password must be 8 to 63 characters.");return}
+  if($("rtsp_pw").value!==$("rtsp_pw2").value){alert("The two stream passwords differ.");return}
   if(!confirm("Install now? The camera backs up its flash, writes the new firmware and restarts on \""+$("ssid").value+"\"."))return;
-  post("install",enc($("f")),function(){$("rootpw").value=$("rootpw2").value=$("psk").value=""});
+  post("install",enc($("f")),function(){$("rootpw").value=$("rootpw2").value=$("psk").value=$("rtsp_pw").value=$("rtsp_pw2").value=""});
 });
 $("showpw").addEventListener("change",function(){
-  var t=this.checked?"text":"password";["psk","rootpw","rootpw2"].forEach(function(id){$(id).type=t})});
+  var t=this.checked?"text":"password";["psk","rootpw","rootpw2","rtsp_pw","rtsp_pw2"].forEach(function(id){$(id).type=t})});
 $("bb").onclick=function(){if(confirm("Save a copy of the camera's flash to the SD card, and change nothing else?"))post("backup")};
 $("br").onclick=function(){post("retry")};
 $("bsnd").onclick=function(){if(S)post("sound","on="+(S.sound?0:1),function(){S.sound=S.sound?0:1;render()})};

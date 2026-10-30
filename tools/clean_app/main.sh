@@ -216,6 +216,14 @@ fi
 if [ "$(setup_opt ftp 1)" = "1" ]; then
     tcpsvd 0 21 ftpd -w / -t 1800 &
 fi
+# Web interface (port 80, root's password). nice 10: it never takes CPU from
+# ak_rtsp. Respawned; ak_setup.conf web=0 turns it off. `webd tls` is the
+# HTTPS front on 443 (the browser only gives the Talk button the microphone
+# over https); it makes its own certificate in /etc/config on first start.
+if [ -x /usr/bin/webd ] && [ "$(setup_opt web 1)" = "1" ]; then
+    ( while :; do nice -n 10 /usr/bin/webd; log "webd exited ($?), restarting in 5s"; sleep 5; done ) &
+    ( while :; do nice -n 10 /usr/bin/webd tls; log "webd tls exited ($?), restarting in 5s"; sleep 5; done ) &
+fi
 
 # --- 7. ak_rtsp, respawned (replaces vendor watchdog + msgserver + cmdserver) ---
 # Back off to 30 s if it keeps dying within 10 s of starting.

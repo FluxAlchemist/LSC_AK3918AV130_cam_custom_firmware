@@ -30,7 +30,7 @@ TARGET_DIV0 = patch_div0
 BUILD_NUM_FILE := build_number.txt
 
 FORCE:
-.PHONY: FORCE all clean upload firmware
+.PHONY: FORCE all clean upload firmware test-auth test-rtsp-host
 
 ASM_SRCS = arm_atomics.S
 SRCS    = main.c \
@@ -39,6 +39,9 @@ SRCS    = main.c \
           venc.c \
           audio.c \
           rtsp.c \
+          rtsp_auth.c \
+          stream.c \
+          md5.c \
           ircut.c \
           ae.c \
           aec_custom.c \
@@ -88,6 +91,22 @@ aec-custom-nosuspend:
 	"$(MAKE)" clean
 	"$(MAKE)" $(TARGET) $(TARGET_DBG) $(TARGET_HOOK) $(TARGET_TOOL) $(TARGET_DIV0) CFLAGS="$(CFLAGS) -DAEC_CUSTOM -DAEC_SKIP_SUSPEND"
 
+# -----------------------------------------------------------------------
+# test-auth — host-side unit test of md5.c + rtsp_auth.c (RTSP Digest).
+# Builds a static x86_64 Linux binary with the same zig and runs it in WSL.
+# -----------------------------------------------------------------------
+test-auth: test_rtsp_auth.c rtsp_auth.c md5.c
+	zig cc -target x86_64-linux-musl -std=gnu99 -O2 -Wall -Wextra -static -o test_rtsp_auth $^
+	wsl -d Ubuntu -- ./test_rtsp_auth /tmp/test_rtsp_auth.conf
+
+# test-rtsp-host — rtsp.c + SmolRTSP on the PC with the hardware stubbed
+# (test_rtsp_host.c), for pointing real RTSP clients at the auth code, and
+# control.c's local socket for webd_host (tools/webd_test.py --av).
+HOST_SRCS = test_rtsp_host.c rtsp.c rtsp_auth.c stream.c md5.c control.c $(filter ../smolrtsp/%,$(SRCS))
+test-rtsp-host: $(HOST_SRCS)
+	zig cc -target x86_64-linux-musl $(filter-out -mfloat-abi=soft,$(CFLAGS)) -static \
+	      -o test_rtsp_host $(HOST_SRCS) -pthread
+
 $(TARGET_HOOK): isp_hook.c
 	$(CC) -std=gnu99 -mfloat-abi=soft -O1 -fPIC -shared -nostdlib -ffreestanding \
 	      -mcpu=arm926ej_s -o $@ $<
@@ -117,7 +136,7 @@ version.o: version.c FORCE
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 clean:
-	-pwsh -NoProfile -NonInteractive -Command "$$ErrorActionPreference='SilentlyContinue'; Get-ChildItem -Path '.' -Filter '*.o' | Remove-Item -Force; Get-ChildItem -Path '../smolrtsp' -Recurse -Filter '*.o' | Remove-Item -Force; Remove-Item -Force '$(TARGET)','$(TARGET_DBG)','$(TARGET_HOOK)','$(TARGET_TOOL)','$(TARGET_DIV0)','version_info.h'; exit 0"
+	-pwsh -NoProfile -NonInteractive -Command "$$ErrorActionPreference='SilentlyContinue'; Get-ChildItem -Path '.' -Filter '*.o' | Remove-Item -Force; Get-ChildItem -Path '../smolrtsp' -Recurse -Filter '*.o' | Remove-Item -Force; Remove-Item -Force '$(TARGET)','$(TARGET_DBG)','$(TARGET_HOOK)','$(TARGET_TOOL)','$(TARGET_DIV0)','test_rtsp_auth','test_rtsp_host','version_info.h'; exit 0"
 
 # -----------------------------------------------------------------------
 # firmware — builds the flashable, timestamped APP squashfs image

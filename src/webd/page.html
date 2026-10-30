@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camera</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--fg:#1c1f24;--mut:#626b77;--line:#dde1e6;--acc:#1f6feb;--acc-fg:#fff;
+--ok:#1a7f37;--bad:#c62828;--warn:#9a6700;--warn-bg:#fff4d6;--bad-bg:#fde8e8;--bar:#e7eaee}
+@media (prefers-color-scheme:dark){:root{--bg:#111418;--card:#1b1f25;--fg:#e6e8eb;--mut:#9aa3ad;--line:#2c323a;
+--acc:#4c8dff;--acc-fg:#fff;--ok:#3fb950;--bad:#ff6b6b;--warn:#e3b341;--warn-bg:#2d2610;--bad-bg:#3a1717;--bar:#2c323a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:720px;margin:0 auto;padding:16px}
+h1{font-size:22px;margin:4px 0 2px}
+h2{font-size:17px;margin:0 0 12px}
+.sub{color:var(--mut);font-size:14px;margin:0 0 14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:0 0 14px}
+label{display:block;font-size:14px;font-weight:600;margin:12px 0 4px}
+input[type=text],input[type=password],select{width:100%;font:inherit;padding:10px 12px;border:1px solid var(--line);
+border-radius:8px;background:var(--bg);color:var(--fg)}
+input:focus,select:focus{outline:2px solid var(--acc);outline-offset:1px}
+.hint{color:var(--mut);font-size:13px;margin:4px 0 0}
+.check{display:flex;align-items:center;gap:10px;font-weight:400;margin:10px 0 0}
+.check input{width:20px;height:20px;margin:0}
+.row{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
+button{font:inherit;font-weight:600;border-radius:8px;padding:10px 16px;border:1px solid var(--line);
+background:var(--card);color:var(--fg);cursor:pointer}
+button.pri{background:var(--acc);border-color:var(--acc);color:var(--acc-fg)}
+button.danger{color:var(--bad);border-color:var(--bad)}
+button:disabled{opacity:.5;cursor:default}
+.msg{border-radius:8px;padding:10px 12px;font-size:14px;margin:0 0 14px}
+.msg.warn{background:var(--warn-bg);color:var(--warn)}
+.msg.bad{background:var(--bad-bg);color:var(--bad)}
+.msg.ok{background:var(--bar);color:var(--ok)}
+dl{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:0;font-size:14px}
+dt{color:var(--mut)}dd{margin:0;word-break:break-word;font-variant-numeric:tabular-nums}
+pre{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all;
+margin:0;height:60vh;overflow:auto;background:var(--bg);border-radius:8px;padding:8px}
+.hide{display:none}
+.top{display:flex;justify-content:space-between;align-items:center;gap:10px}
+nav{display:flex;gap:4px;flex-wrap:wrap;margin:0 0 14px;border-bottom:1px solid var(--line)}
+nav button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:8px 12px;color:var(--mut)}
+nav button.on{color:var(--fg);border-bottom-color:var(--acc)}
+.tune{display:grid;grid-template-columns:150px 1fr 64px;gap:6px 12px;align-items:center;font-size:14px}
+.tune input[type=range]{width:100%}
+.tune output{font-variant-numeric:tabular-nums;text-align:right}
+.tune .grp{grid-column:1/-1;font-weight:700;margin-top:10px}
+.tune .grp:first-child{margin-top:0}
+.small{font-size:13px;padding:6px 10px}
+main.wide{max-width:1320px}
+.vwrap{background:#000;border-radius:8px;overflow:hidden}
+.vwrap video{display:block;width:100%;aspect-ratio:16/9;background:#000}
+.vbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px;background:var(--bar)}
+.vbar .grow{flex:1;min-width:80px;font-size:13px;color:var(--mut)}
+.vbar button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:var(--acc-fg)}
+#btalk[aria-pressed=true]{background:var(--bad);border-color:var(--bad)}
+.vwrap:fullscreen{display:flex;flex-direction:column;border-radius:0}
+.vwrap:fullscreen video{flex:1;min-height:0;aspect-ratio:auto;height:auto;object-fit:contain}
+.vwrap:-webkit-full-screen{display:flex;flex-direction:column;border-radius:0;width:100%;height:100%}
+.vwrap:-webkit-full-screen video{flex:1;min-height:0;aspect-ratio:auto;height:auto;object-fit:contain}
+@media (min-width:1000px){.lv{display:grid;grid-template-columns:3fr 2fr;gap:14px;align-items:start}
+.lv>.card{margin:0}.lv>#t-live{position:sticky;top:8px}}
+</style>
+</head>
+<body>
+<main>
+<div class="top"><h1 id="title">Camera</h1><button class="small hide" id="blogout" type="button">Log out</button></div>
+<p class="sub" id="sub"></p>
+<div id="banner"></div>
+
+<section class="card hide" id="login">
+<h2>Log in</h2>
+<form id="lf">
+<label for="lpw">Camera password (user <b>root</b>)</label>
+<input type="password" id="lpw" autocomplete="current-password" autofocus>
+<div class="row"><button class="pri" type="submit">Log in</button></div>
+</form>
+</section>
+
+<div id="app" class="hide">
+<nav id="tabs">
+<button data-t="status" class="on">Status</button><button data-t="live">Live &amp; image</button>
+<button data-t="network">Network</button><button data-t="access">Access</button>
+<button data-t="log">Log</button><button data-t="system">System</button>
+</nav>
+
+<section class="card" id="t-status">
+<h2>Status</h2>
+<dl id="stdl"></dl>
+<p class="hint">Stream: <b id="url"></b></p>
+</section>
+
+<div class="lv">
+<section class="card hide" id="t-live">
+<div class="top"><h2>Live</h2><span class="hint" id="liveinfo"></span></div>
+<div class="vwrap" id="vwrap">
+<video id="vid" muted playsinline></video>
+<div class="vbar">
+<button class="pri small" id="bplay" type="button">&#9654; Start</button>
+<span class="grow" id="livemsg">Stopped</span>
+<button class="small" id="bsnd" type="button" aria-pressed="false">Sound on</button>
+<button class="small" id="btalk" type="button" aria-pressed="false" disabled>Talk</button>
+<button class="small" id="bshot" type="button" disabled>Screenshot</button>
+<button class="small" id="bfull" type="button">Fullscreen</button>
+</div>
+</div>
+<p class="hint">Video and sound, about a second behind. Talk: tap to start, tap again to stop. Stops when you leave this tab.</p>
+<p class="hint" id="talkhint"></p>
+</section>
+
+<section class="card hide" id="t-image">
+<div class="top"><h2>Image and audio</h2>
+<span><button class="small" id="bsave" type="button">Export&hellip;</button> <button class="small" id="bload" type="button">Import&hellip;</button></span></div>
+<input type="file" id="fload" accept=".json,application/json" class="hide">
+<div class="tune" id="tune"></div>
+<div class="row"><button class="pri small" id="bkeep" type="button">Save on camera</button>
+<button class="small" id="breset" type="button">Reset to defaults</button>
+<span class="hint" id="tunesaved"></span></div>
+<p class="hint">Changes apply at once. <b>Save on camera</b> keeps them after a restart (the settings that differ
+from the defaults, in the camera's config); <b>Reset to defaults</b> removes them. <b>Export</b> writes the
+current values to a JSON file, <b>Import</b> sets them from one (then Save on camera to keep them).</p>
+</section>
+</div>
+
+<section class="card hide" id="t-network">
+<h2>Network</h2>
+<form id="nf" autocomplete="off">
+<label for="hostname">Device name</label>
+<input type="text" id="hostname" maxlength="63" pattern="[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?" autocapitalize="off" spellcheck="false">
+<p class="hint">What your router shows. Letters, digits and -.</p>
+<label for="ssid">WiFi name</label>
+<input type="text" id="ssid" maxlength="32" autocapitalize="off" spellcheck="false">
+<label for="psk">WiFi password</label>
+<input type="password" id="psk" maxlength="63" placeholder="unchanged unless you change the WiFi name or type one">
+<p class="hint">A wrong WiFi name or password takes the camera off your network after the restart; the
+SD-card update folder (<b>ak_update/wpa_supplicant.conf</b>) fixes it.</p>
+<div class="row"><button class="pri" type="submit">Save</button></div>
+</form>
+</section>
+
+<section class="card hide" id="t-access">
+<h2>Stream login</h2>
+<form id="rf" autocomplete="off">
+<label for="ruser">Stream user name</label>
+<input type="text" id="ruser" maxlength="32" pattern="[A-Za-z0-9._\-]*" autocapitalize="off" spellcheck="false">
+<label for="rpw">Stream password</label>
+<input type="password" id="rpw" maxlength="64" autocomplete="new-password">
+<label for="rpw2">Stream password again</label>
+<input type="password" id="rpw2" maxlength="64" autocomplete="new-password">
+<p class="hint">For the video stream and talkback: <b>rtsp://user:password@camera/</b>. At least 6 characters,
+no spaces or <b>: @ / ? # %</b>. Empty user name: stream without password.</p>
+<div class="row"><button class="pri" type="submit">Save stream login</button></div>
+</form>
+</section>
+<section class="card hide" id="t-access2">
+<h2>Camera password</h2>
+<form id="pf" autocomplete="off">
+<label for="pold">Current password</label>
+<input type="password" id="pold" autocomplete="current-password">
+<label for="pnew">New password</label>
+<input type="password" id="pnew" maxlength="64" autocomplete="new-password">
+<label for="pnew2">New password again</label>
+<input type="password" id="pnew2" maxlength="64" autocomplete="new-password">
+<p class="hint">For this page, Telnet and FTP (user <b>root</b>). At least 6 characters. Applies at once.</p>
+<div class="row"><button class="pri" type="submit">Change password</button></div>
+</form>
+</section>
+<section class="card hide" id="t-access3">
+<h2>Management</h2>
+<form id="mf">
+<label class="check"><input type="checkbox" id="telnet"> Telnet (port 23)</label>
+<label class="check"><input type="checkbox" id="ftp"> FTP (port 21)</label>
+<p class="hint">This page stays on either way.</p>
+<div class="row"><button class="pri" type="submit">Save</button></div>
+</form>
+</section>
+
+<section class="card hide" id="t-log">
+<div class="top"><h2>ak_rtsp log</h2><label class="check" style="margin:0"><input type="checkbox" id="lfollow" checked> Follow</label></div>
+<pre id="log"></pre>
+</section>
+
+<section class="card hide" id="t-system">
+<h2>System</h2>
+<p class="hint">Device name, WiFi, stream login and Telnet/FTP changes take effect after a restart.</p>
+<div class="row"><button class="danger" id="breboot" type="button">Restart camera</button></div>
+</section>
+</div>
+</main>
+<script>
+"use strict";
+var $=function(id){return document.getElementById(id)};
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
+var tab="status",timer=null,logNext=0,restartNeeded=false;
+
+function req(method,path,data,cb){
+  var x=new XMLHttpRequest();
+  x.open(method,path,true);x.timeout=8000;
+  if(method==="POST"){x.setRequestHeader("Content-Type","application/x-www-form-urlencoded");x.setRequestHeader("X-Webd","1")}
+  x.onload=function(){var r={};try{r=JSON.parse(x.responseText)}catch(e){}
+    if(x.status===401&&path!=="/api/login"){showLogin();return}
+    cb&&cb(x.status,r)};
+  x.onerror=x.ontimeout=function(){$("sub").textContent="No answer from the camera";cb&&cb(0,{})};
+  var body="";
+  if(data)body=Object.keys(data).map(function(k){return encodeURIComponent(k)+"="+encodeURIComponent(data[k])}).join("&");
+  x.send(body);
+}
+function banner(kind,html){$("banner").innerHTML=html?'<div class="msg '+kind+'">'+html+"</div>":""}
+function result(st,r,okText){
+  if(r.ok){banner("ok",okText);return true}
+  banner("bad",esc(r.error||("Failed ("+st+")")));return false;
+}
+function needRestart(){restartNeeded=true;
+  banner("warn",'Saved. Takes effect after a restart (<b>System</b> tab).')}
+
+function showLogin(){
+  clearInterval(timer);$("app").classList.add("hide");$("blogout").classList.add("hide");
+  $("login").classList.remove("hide");$("sub").textContent="";$("lpw").focus();
+}
+function showApp(){
+  $("login").classList.add("hide");$("app").classList.remove("hide");$("blogout").classList.remove("hide");
+  select(tab);
+}
+$("lf").onsubmit=function(e){e.preventDefault();
+  req("POST","/api/login",{password:$("lpw").value},function(st,r){
+    $("lpw").value="";
+    if(r.ok){banner("","");showApp()}else banner("bad",esc(r.error||"Login failed"))});
+};
+$("blogout").onclick=function(){req("POST","/api/logout",null,function(){showLogin()})};
+
+Array.prototype.forEach.call(document.querySelectorAll("#tabs button"),function(b){
+  b.onclick=function(){select(b.dataset.t)}});
+function select(t){
+  tab=t;
+  Array.prototype.forEach.call(document.querySelectorAll("#tabs button"),function(b){b.classList.toggle("on",b.dataset.t===t)});
+  if(t!=="live")liveStop();
+  document.querySelector("main").classList.toggle("wide",t==="live");
+  ["status","live","image","network","access","access2","access3","log","system"].forEach(function(s){
+    $("t-"+s).classList.toggle("hide",!(s===t||(t==="access"&&/^access/.test(s))||(t==="live"&&s==="image")))});
+  if(!restartNeeded)banner("","");
+  clearInterval(timer);timer=null;
+  if(t==="status"){status();timer=setInterval(status,3000)}
+  if(t==="live")loadTune();
+  if(t==="network"||t==="access")loadSettings();
+  if(t==="log"){logNext=0;$("log").textContent="";pollLog();timer=setInterval(pollLog,2000)}
+}
+
+function fmtUp(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);
+  return (d?d+"d ":"")+h+"h "+m+"m"}
+function status(){
+  req("GET","/api/status",null,function(st,s){
+    if(st!==200)return;
+    $("title").textContent=s.hostname||"Camera";document.title=s.hostname||"Camera";
+    $("sub").textContent=s.ip;
+    var rows=[["Uptime",fmtUp(s.uptime)],["Load",s.load.join(" ")],
+      ["Memory free",Math.round(s.mem_avail_kb/1024)+" of "+Math.round(s.mem_total_kb/1024)+" MB"],
+      ["WiFi",(s.ssid||"?")+(s.wifi_dbm?" ("+s.wifi_dbm+" dBm)":"")],["Address",s.ip],
+      ["Stream server",s.ak_rtsp_pid?"running"+(s.ak_rtsp_cpu>=0?", "+s.ak_rtsp_cpu.toFixed(1)+" % CPU":""):"NOT running"],
+      ["Stream clients",s.rtsp_clients],["SD card",s.sd?"mounted":"not mounted"]];
+    $("stdl").innerHTML=rows.map(function(r){return "<dt>"+esc(r[0])+"</dt><dd>"+esc(r[1])+"</dd>"}).join("");
+    $("url").textContent="rtsp://"+s.ip+":554/";
+  });
+}
+
+/* name: [label, group, min, max, step] ; choice lists for the rest */
+var TUNE={"ae.enabled":["Auto exposure","Exposure","bool"],"ae.stable_range":["Stable range","Exposure",0,99,1],
+ "ae.hold_range":["Hold range","Exposure",0,99,1],"ae.speed":["Speed","Exposure",0,99,1],
+ "ae.exp_max":["Max exposure","Exposure",0,32767,1],
+ "isp.brightness":["Brightness","Image",-50,50,1],"isp.contrast":["Contrast","Image",-50,50,1],
+ "isp.saturation":["Saturation","Image",-50,50,1],"isp.sharpness":["Sharpness","Image",-50,50,1],
+ "night.mode":["Mode","Day / night",["auto","day","night"]],"night.state":["Now","Day / night","ro"],
+ "night.trigger_hw_exp":["Night above","Day / night",0,16384,1],"night.day_hw_exp":["Day below","Day / night",0,16384,1],
+ "night.confirm_samples":["Confirm samples","Day / night",1,60,1],"night.lock_ms":["Lock (ms)","Day / night",0,120000,1000],
+ "audio.mic_gain":["Mic gain","Audio",0,7,1],"talk.gain":["Speaker gain","Audio",0,7,1]};
+function loadTune(){
+  $("tune").innerHTML="Loading&hellip;";
+  req("GET","/api/tune",null,function(st,t){
+    if(st!==200){$("tune").innerHTML='<span class="hint">'+esc(t.error||"ak_rtsp is not answering")+"</span>";return}
+    var h="",grp="";
+    Object.keys(TUNE).forEach(function(k){
+      if(!(k in t))return;
+      var d=TUNE[k],v=t[k];
+      if(d[1]!==grp){grp=d[1];h+='<div class="grp">'+esc(grp)+"</div>"}
+      h+="<span>"+esc(d[0])+"</span>";
+      if(d[2]==="bool")h+='<label class="check" style="margin:0"><input type="checkbox" data-k="'+k+'"'+(v==="1"?" checked":"")+"></label><span></span>";
+      else if(d[2]==="ro")h+="<span>"+esc(v)+"</span><span></span>";
+      else if(Array.isArray(d[2]))h+='<select data-k="'+k+'">'+d[2].map(function(o){return "<option"+(o===v?" selected":"")+">"+o+"</option>"}).join("")+"</select><span></span>";
+      else h+='<input type="range" data-k="'+k+'" min="'+d[2]+'" max="'+d[3]+'" step="'+d[4]+'" value="'+esc(parseInt(v,10)||0)+'"><output>'+esc(parseInt(v,10)||0)+"</output>";
+    });
+    $("tune").innerHTML=h;
+    var n=parseInt(t["tune.saved"],10);
+    $("tunesaved").textContent=isNaN(n)?"":n?n+" saved setting"+(n>1?"s":"")+" in use":"Defaults (nothing saved)";
+    Array.prototype.forEach.call($("tune").querySelectorAll("[data-k]"),function(el){
+      var send=function(){var v=el.type==="checkbox"?(el.checked?"1":"0"):el.value;
+        req("POST","/api/tune",{name:el.dataset.k,value:v},function(st,r){if(!r.ok)banner("bad",esc(r.error||"Failed"))})};
+      if(el.type==="range"){el.oninput=function(){el.nextSibling.textContent=el.value};el.onchange=send}
+      else el.onchange=send;
+    });
+  });
+}
+
+function camName(){return ($("title").textContent||"camera").replace(/[^A-Za-z0-9-]/g,"_")}
+function stamp(){var d=new Date(),p=function(n){return (n<10?"0":"")+n};
+  return d.getFullYear()+p(d.getMonth()+1)+p(d.getDate())+"-"+p(d.getHours())+p(d.getMinutes())+p(d.getSeconds())}
+function saveFile(blob,name,share){
+  var f=null;try{f=new File([blob],name,{type:blob.type})}catch(e){}
+  /* phones: the share sheet ("Save image" / "Save to Files"); elsewhere a download */
+  if(share&&f&&navigator.canShare&&navigator.maxTouchPoints>0&&navigator.canShare({files:[f]})){
+    navigator.share({files:[f]}).catch(function(){});return}
+  var a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;
+  document.body.appendChild(a);a.click();a.remove();
+  setTimeout(function(){URL.revokeObjectURL(a.href)},10000);
+}
+function writable(k){return TUNE[k]&&TUNE[k][2]!=="ro"}
+$("bkeep").onclick=function(){
+  req("POST","/api/tune_save",null,function(st,r){if(result(st,r,"Saved on the camera: these settings stay after a restart."))loadTune()});
+};
+$("breset").onclick=function(){
+  if(!confirm("Set every image and audio setting back to its default, and remove the saved settings?"))return;
+  req("POST","/api/tune_reset",null,function(st,r){if(result(st,r,"Back to the defaults."))loadTune()});
+};
+$("bsave").onclick=function(){
+  req("GET","/api/tune",null,function(st,t){
+    if(st!==200){banner("bad",esc(t.error||"ak_rtsp is not answering"));return}
+    var o={};Object.keys(TUNE).forEach(function(k){if(writable(k)&&k in t)o[k]=t[k]});
+    var doc={camera:$("title").textContent,saved:new Date().toISOString(),tuning:o};
+    saveFile(new Blob([JSON.stringify(doc,null,2)+"\n"],{type:"application/json"}),"tuning-"+camName()+"-"+stamp()+".json",false);
+  });
+};
+$("bload").onclick=function(){$("fload").value="";$("fload").click()};
+$("fload").onchange=function(){
+  var f=this.files[0];if(!f)return;
+  var rd=new FileReader();
+  rd.onload=function(){
+    var o;try{o=JSON.parse(rd.result)}catch(e){banner("bad","Not a JSON file.");return}
+    if(o&&o.tuning)o=o.tuning;
+    var keys=Object.keys(o||{}).filter(writable);
+    if(!keys.length){banner("bad","No camera tuning values in that file.");return}
+    var ok=0,bad=[];
+    (function next(){
+      if(!keys.length){
+        banner(bad.length?"warn":"ok",ok+" settings loaded"+(bad.length?"; not applied: "+esc(bad.join(", ")):"")+".");
+        loadTune();return}
+      var k=keys.shift();
+      req("POST","/api/tune",{name:k,value:String(o[k])},function(st,r){if(r.ok)ok++;else bad.push(k);next()});
+    })();
+  };
+  rd.readAsText(f);
+};
+
+var S={};
+function loadSettings(){
+  req("GET","/api/settings",null,function(st,s){
+    if(st!==200)return;S=s;
+    $("hostname").value=s.hostname;$("ssid").value=s.ssid;$("psk").value="";
+    $("ruser").value=s.rtsp_user;$("rpw").value=$("rpw2").value="";
+    $("telnet").checked=!!s.telnet;$("ftp").checked=!!s.ftp;
+  });
+}
+$("nf").onsubmit=function(e){e.preventDefault();
+  var d={};
+  if($("hostname").value!==S.hostname)d.hostname=$("hostname").value;
+  if($("ssid").value!==S.ssid||$("psk").value){
+    if(!confirm("Change the WiFi to \""+$("ssid").value+"\"? If the name or password is wrong, the camera won't come back on your network after the restart."))return;
+    d.ssid=$("ssid").value;d.psk=$("psk").value}
+  if(!Object.keys(d).length){banner("ok","Nothing changed.");return}
+  req("POST","/api/settings",d,function(st,r){if(result(st,r)){needRestart();loadSettings()}});
+};
+$("rf").onsubmit=function(e){e.preventDefault();
+  if($("rpw").value!==$("rpw2").value){banner("bad","The two stream passwords differ.");return}
+  req("POST","/api/settings",{rtsp_user:$("ruser").value.trim(),rtsp_pw:$("rpw").value,rtsp_pw2:$("rpw2").value},
+    function(st,r){$("rpw").value=$("rpw2").value="";if(result(st,r)){needRestart();loadSettings()}});
+};
+$("pf").onsubmit=function(e){e.preventDefault();
+  if($("pnew").value!==$("pnew2").value){banner("bad","The two new passwords differ.");return}
+  req("POST","/api/password",{old:$("pold").value,"new":$("pnew").value,new2:$("pnew2").value},
+    function(st,r){$("pold").value=$("pnew").value=$("pnew2").value="";result(st,r,"Password changed.")});
+};
+$("mf").onsubmit=function(e){e.preventDefault();
+  req("POST","/api/settings",{telnet:$("telnet").checked?1:0,ftp:$("ftp").checked?1:0},
+    function(st,r){if(result(st,r))needRestart()});
+};
+
+/* Live view: fragmented MP4 over a WebSocket (webd live.c) into Media Source
+   Extensions. First message (text): codec + size; then the init segment and one
+   fragment per frame (binary). ManagedMediaSource where it exists (Safari on
+   iPhone/iPad), MediaSource elsewhere. */
+var live={ws:null,sb:null,q:[],url:null};
+function liveMsg(t){$("livemsg").textContent=t}
+function liveUi(on){$("bplay").innerHTML=on?"&#9632; Stop":"&#9654; Start";if(!on){$("bshot").disabled=true;$("btalk").disabled=true}}
+function liveStop(msg){
+  talkStop();audioStop();
+  if(live.ws){live.ws.onclose=null;live.ws.close()}
+  live.ws=null;live.sb=null;live.q=[];
+  var v=$("vid");v.removeAttribute("src");v.load();
+  if(live.url){URL.revokeObjectURL(live.url);live.url=null}
+  liveUi(false);liveMsg(typeof msg==="string"?msg:"Stopped");
+}
+$("bplay").onclick=function(){if(live.ws)liveStop();else liveStart()};
+$("vid").addEventListener("playing",function(){$("bshot").disabled=false;liveMsg("Live")});
+$("bshot").onclick=function(){
+  var v=$("vid");if(v.readyState<2||!v.videoWidth)return;
+  var c=document.createElement("canvas");c.width=v.videoWidth;c.height=v.videoHeight;
+  c.getContext("2d").drawImage(v,0,0,c.width,c.height);
+  c.toBlob(function(b){if(b)saveFile(b,camName()+"-"+stamp()+".png",true)},"image/png");
+};
+$("bfull").onclick=function(){
+  var w=$("vwrap"),v=$("vid"),d=document;
+  if(d.fullscreenElement||d.webkitFullscreenElement){(d.exitFullscreen||d.webkitExitFullscreen).call(d);return}
+  if(w.requestFullscreen)w.requestFullscreen().catch(function(){});
+  else if(w.webkitRequestFullscreen)w.webkitRequestFullscreen();
+  else if(v.webkitEnterFullscreen)v.webkitEnterFullscreen();   /* iPhone: the video only */
+};
+function liveStart(){
+  liveStop();
+  var MS=window.ManagedMediaSource||window.MediaSource;
+  if(!MS){liveMsg("This browser has no Media Source Extensions: no live view here.");return}
+  liveUi(true);
+  audioStart();                              /* inside the click: browsers allow sound then */
+  var v=$("vid");
+  if(window.ManagedMediaSource)v.disableRemotePlayback=true;
+  liveMsg("Connecting\u2026");
+  var ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/api/live");
+  ws.binaryType="arraybuffer";live.ws=ws;
+  ws.onmessage=function(e){
+    if(typeof e.data==="string"){
+      var m={};try{m=JSON.parse(e.data)}catch(x){}
+      if(m.error){liveStop(m.error);return}
+      if(m.talk){talkState(m.talk);return}
+      $("btalk").disabled=false;
+      var type='video/mp4; codecs="'+m.codec+'"';
+      if(!MS.isTypeSupported(type)){liveStop("This browser can't play "+m.codec+".");return}
+      $("liveinfo").textContent=m.width+"\u00d7"+m.height;liveMsg("Starting");
+      var ms=new MS();live.url=URL.createObjectURL(ms);v.src=live.url;
+      ms.addEventListener("sourceopen",function(){
+        live.sb=ms.addSourceBuffer(type);live.sb.addEventListener("updateend",livePump);livePump()});
+      return;
+    }
+    if(e.data.byteLength>8&&new DataView(e.data).getUint32(0)===0x41554431){audioPlay(e.data);return}  /* "AUD1" */
+    live.q.push(e.data);
+    if(live.q.length>150){liveMsg("This browser is falling behind; reconnecting.");liveStart();return}
+    livePump();
+  };
+  ws.onclose=function(){if(live.ws===ws)liveStop("Connection ended")};
+}
+function livePump(){
+  var sb=live.sb,v=$("vid");
+  if(!sb||sb.updating)return;
+  if(v.buffered.length){
+    var end=v.buffered.end(v.buffered.length-1);
+    if(end-v.currentTime>1.5)v.currentTime=end-0.3;          /* stay at the live edge */
+    if(end-v.buffered.start(0)>30){sb.remove(0,end-10);return} /* keep ~10 s */
+  }
+  if(live.q.length){
+    try{sb.appendBuffer(live.q.shift())}
+    catch(e){liveMsg("Playback error: "+e.name+"; reconnecting.");liveStart();return}
+  }
+  if(v.paused&&v.readyState>=2)v.play().catch(function(){});
+}
+
+/* Sound: the camera's mic as "AUD1" + sample position + 16-bit LE PCM at 8 kHz,
+   played with Web Audio about 0.4 s late (roughly with the video). A gap in the
+   positions, an underrun or too much backlog restarts the schedule. */
+var au={ctx:null,gain:null,next:0,pos:-1,rate8k:true,muted:false};
+try{au.muted=localStorage.getItem("webd.muted")==="1"}catch(e){}
+function sndUi(){var b=$("bsnd");b.textContent=au.muted?"Sound off":"Sound on";b.setAttribute("aria-pressed",au.muted?"false":"true")}
+sndUi();
+$("bsnd").onclick=function(){
+  au.muted=!au.muted;sndUi();
+  try{localStorage.setItem("webd.muted",au.muted?"1":"0")}catch(e){}
+  if(au.gain)au.gain.gain.value=au.muted?0:1;
+  if(au.ctx&&au.ctx.state==="suspended")au.ctx.resume();
+};
+function audioStart(){
+  var AC=window.AudioContext||window.webkitAudioContext;
+  if(!AC||au.ctx)return;
+  au.ctx=new AC();au.gain=au.ctx.createGain();au.gain.gain.value=au.muted?0:1;
+  au.gain.connect(au.ctx.destination);au.next=0;au.pos=-1;
+  if(au.ctx.state==="suspended")au.ctx.resume();
+}
+function audioStop(){if(au.ctx){au.ctx.close().catch(function(){});au.ctx=null;au.gain=null}}
+function audioPlay(buf){
+  var c=au.ctx;if(!c)return;
+  var dv=new DataView(buf),pos=dv.getUint32(4),n=(buf.byteLength-8)>>1,f=new Float32Array(n);
+  for(var i=0;i<n;i++)f[i]=dv.getInt16(8+2*i,true)/32768;
+  var now=c.currentTime;
+  if(pos!==au.pos||au.next<now+0.05||au.next>now+1)au.next=now+0.4;
+  au.pos=(pos+n)>>>0;
+  var b=null;
+  if(au.rate8k)try{b=c.createBuffer(1,n,8000);b.getChannelData(0).set(f)}catch(e){au.rate8k=false}
+  if(!b){                                   /* no 8 kHz buffers here: resample by hand */
+    var r=c.sampleRate/8000,m=Math.floor(n*r);b=c.createBuffer(1,m,c.sampleRate);var o=b.getChannelData(0);
+    for(var j=0;j<m;j++){var x=j/r,k=Math.floor(x),t=x-k;o[j]=f[k]*(1-t)+(k+1<n?f[k+1]:f[k])*t}
+  }
+  var s=c.createBufferSource();s.buffer=b;s.connect(au.gain);s.start(au.next);
+  au.next+=n/8000;
+}
+
+/* Talk: tap on, tap off. The mic (echo cancellation on) goes down to 8 kHz,
+   G.711 u-law, "TLK1" + bytes, every ~40 ms. Needs https:// (the browser only
+   gives a page the mic over a secure connection). webd answers talk on / busy /
+   off; ak_rtsp lets one talker at a time have the speaker (RTSP too). */
+var tk={on:false,stream:null,ctx:null,node:null,src:null,acc:0,sum:0,cnt:0};
+function talkHint(h){$("talkhint").innerHTML=h||""}
+function talkUi(){var b=$("btalk");b.setAttribute("aria-pressed",tk.on?"true":"false");b.textContent=tk.on?"Talking…":"Talk"}
+function ulaw(s){
+  var sign=0;if(s<0){sign=0x80;s=-s}if(s>32635)s=32635;s+=0x84;
+  var e=7;for(var m=0x4000;!(s&m)&&e>0;m>>=1)e--;
+  return ~(sign|e<<4|(s>>(e+3)&15))&255;
+}
+$("btalk").onclick=function(){
+  if(tk.on){talkStop();return}
+  if(!window.isSecureContext||!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+    var u="https://"+location.hostname+"/";
+    talkHint('Talking needs the secure page: <a href="'+esc(u)+'">'+esc(u)+'</a> (the camera makes its own certificate, so the browser warns once).');
+    return;
+  }
+  talkHint("");tk.on=true;talkUi();
+  navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}})
+  .then(function(st){
+    if(!tk.on||!live.ws){st.getTracks().forEach(function(t){t.stop()});return}
+    var AC=window.AudioContext||window.webkitAudioContext,c=new AC();
+    tk.stream=st;tk.ctx=c;tk.src=c.createMediaStreamSource(st);
+    tk.node=c.createScriptProcessor(2048,1,1);tk.acc=0;tk.sum=0;tk.cnt=0;
+    var step=c.sampleRate/8000;
+    tk.node.onaudioprocess=function(ev){
+      var x=ev.inputBuffer.getChannelData(0),out=[];
+      for(var i=0;i<x.length;i++){                /* average each 1/8000 s: a simple low-pass */
+        tk.sum+=x[i];tk.cnt++;tk.acc+=1;
+        if(tk.acc>=step){tk.acc-=step;var v=tk.sum/tk.cnt;tk.sum=0;tk.cnt=0;
+          out.push(ulaw(Math.max(-32768,Math.min(32767,Math.round(v*32767)))))}
+      }
+      if(!out.length||!live.ws||live.ws.readyState!==1)return;
+      var m=new Uint8Array(4+out.length);m.set([84,76,75,49]);m.set(out,4);   /* "TLK1" */
+      live.ws.send(m.buffer);
+    };
+    tk.src.connect(tk.node);tk.node.connect(c.destination);
+    if(c.state==="suspended")c.resume();
+  })
+  .catch(function(e){tk.on=false;talkUi();
+    var n=e&&e.name,h={
+      NotAllowedError:"The browser blocked the microphone for this page. Allow it in the site settings (address bar lock/&#9432; or aA icon &rarr; Microphone), and check that the browser app itself may use the microphone (phone Settings &rarr; Apps/Privacy &rarr; Microphone).",
+      NotFoundError:"This device has no microphone the browser can use.",
+      NotReadableError:"The microphone is in use by another app, or the system refused it."}[n];
+    talkHint((h||"No microphone")+" <span class=\"hint\">("+esc(n||"")+(e&&e.message?": "+esc(e.message):"")+")</span>")});
+};
+function talkStop(){
+  var was=tk.on;tk.on=false;talkUi();
+  if(tk.node){tk.node.onaudioprocess=null;tk.node.disconnect()}
+  if(tk.src)tk.src.disconnect();
+  if(tk.stream)tk.stream.getTracks().forEach(function(t){t.stop()});
+  if(tk.ctx)tk.ctx.close().catch(function(){});
+  tk.node=tk.src=tk.stream=tk.ctx=null;
+  if(was&&live.ws&&live.ws.readyState===1)live.ws.send('{"talk":"stop"}');
+}
+function talkState(s){
+  if(s==="busy"){talkStop();talkHint("Someone else is talking to the camera (another viewer or an RTSP client).")}
+  else if(s==="error"){talkStop();talkHint("The camera's speaker is not answering.")}
+}
+
+function pollLog(){
+  req("GET","/api/log?after="+logNext,null,function(st,r){
+    if(st!==200||!r.lines)return;
+    var pre=$("log");
+    if(r.lines.length){pre.textContent+=r.lines.join("\n")+"\n";
+      if(pre.textContent.length>200000)pre.textContent=pre.textContent.slice(-150000)}
+    logNext=r.next;
+    if($("lfollow").checked)pre.scrollTop=pre.scrollHeight;
+  });
+}
+
+$("breboot").onclick=function(){
+  if(!confirm("Restart the camera now? The stream stops for about a minute."))return;
+  req("POST","/api/reboot",null,function(st,r){
+    if(!r.ok){result(st,r);return}
+    restartNeeded=false;clearInterval(timer);
+    banner("warn","Restarting&hellip; this page reconnects when the camera is back.");
+    setTimeout(function wait(){req("GET","/api/status",null,function(st){if(st===200){banner("ok","The camera is back.");select(tab)}else setTimeout(wait,3000)})},20000);
+  });
+};
+
+req("GET","/api/status",null,function(st){if(st===200)showApp()});
+</script>
+</body>
+</html>

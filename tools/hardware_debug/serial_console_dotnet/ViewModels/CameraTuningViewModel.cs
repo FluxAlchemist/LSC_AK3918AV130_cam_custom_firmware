@@ -73,9 +73,20 @@ namespace serial_console_dotnet.ViewModels
         private SolidColorBrush _statusColor = new(Colors.Red);
         public SolidColorBrush StatusColor { get => _statusColor; set => SetProperty(ref _statusColor, value); }
 
+        /// <summary>Stream login (ak_rtsp's rtsp_user, set on the setup page).
+        /// Empty user = the camera's stream has no password.</summary>
+        private string _rtspUser = "";
+        public string RtspUser { get => _rtspUser; set => SetProperty(ref _rtspUser, value); }
+
+        private string _rtspPassword = "";
+        public string RtspPassword { get => _rtspPassword; set => SetProperty(ref _rtspPassword, value); }
+
         /// <summary>RTSP URL for the embedded LibVLCSharp preview — same host,
-        /// standard RTSP port 554, no credentials (matches ak_rtsp's server).</summary>
-        public string RtspUrl => $"rtsp://{Host}:554/";
+        /// standard RTSP port 554, the stream login in the URL if one is set
+        /// (libVLC answers ak_rtsp's Digest challenge with it).</summary>
+        public string RtspUrl => RtspUser.Length == 0
+            ? $"rtsp://{Host}:554/"
+            : $"rtsp://{Uri.EscapeDataString(RtspUser)}:{Uri.EscapeDataString(RtspPassword)}@{Host}:554/";
 
         // ---- AE tuning --------------------------------------------------------
 
@@ -165,7 +176,7 @@ namespace serial_console_dotnet.ViewModels
             TalkStatus = "Connecting...";
             try
             {
-                await _talkback.StartAsync(Host);
+                await _talkback.StartAsync(Host, RtspUser, RtspPassword);
                 if (IsTalking) TalkStatus = "Talking - release to stop";
                 return true;
             }

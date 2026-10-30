@@ -293,7 +293,7 @@ unit)
     cp $PAY/bin/flash_tool $D/flash_tool && chmod 0755 $D/flash_tool || die "cannot copy flash_tool"
     set -f      # file names like bin/[ must not be globbed
     for f in $(cd $STAGE && find . -type f | sort); do
-        case $f in ./sbin/main.sh|./sbin/sd_update.sh|./bin/ak_rtsp|./bin/flash_tool) continue ;; esac
+        case $f in ./sbin/main.sh|./sbin/sd_update.sh|./bin/ak_rtsp|./bin/flash_tool|./bin/webd) continue ;; esac
         cmp -s $STAGE/$f $USR/$f || die "staged $f differs from $USR/$f"
     done
     set +f

@@ -1,3 +1,4 @@
+#define _GNU_SOURCE   /* strcasestr */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,7 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <stdbool.h>
+#include <pthread.h>
 #include <smolrtsp.h>
 #include <smolrtsp/types/rtcp.h>
 #include <interface99.h>
@@ -21,6 +23,8 @@
 #include "ak_ioctls.h"
 #include "audio.h"
 #include "rtsp.h"
+#include "rtsp_auth.h"
+#include "stream.h"
 #include "ak_time.h"
 
 /* -------------------------------------------------------------------------
@@ -65,7 +69,43 @@ typedef struct {
     bool backchannel_offered;
     int  bc_channel;   /* TCP interleaved RTP channel, -1 if none */
     int  bc_udp_fd;    /* UDP receive socket, -1 if none */
+
+    /* Digest auth (rtsp_auth.c). The nonce lives as long as this TCP
+     * connection (no nonce table needed); once a request has passed, the
+     * connection is authorized for the rest of its life. */
+    char nonce[33];
+    bool authorized;
+    int  auth_failures;
+
+    /* This client's place in stream.c's rings (set at PLAY), its copy of the
+     * current frame, and its own audio RTP timestamp origin. */
+    uint32_t vseq, aseq;
+    uint8_t *vbuf;
+    size_t   vcap;
+    uint32_t audio_ts_base;
+    bool     has_talk;     /* holds the speaker (see talk_owner) */
 } Client;
+
+/* One talkback session at a time: there is one speaker. Shared with the
+ * local socket's TALK (control.c, the web interface). */
+static pthread_mutex_t g_talk_lock = PTHREAD_MUTEX_INITIALIZER;
+static const void *g_talk_owner;
+
+int rtsp_talk_acquire(const void *who)
+{
+    pthread_mutex_lock(&g_talk_lock);
+    int ok = !g_talk_owner || g_talk_owner == who;
+    if (ok) g_talk_owner = who;
+    pthread_mutex_unlock(&g_talk_lock);
+    return ok ? 0 : -1;
+}
+
+void rtsp_talk_release(const void *who)
+{
+    pthread_mutex_lock(&g_talk_lock);
+    if (g_talk_owner == who) g_talk_owner = NULL;
+    pthread_mutex_unlock(&g_talk_lock);
+}
 
 declImpl(SmolRTSP_Controller, Client);
 
@@ -84,6 +124,8 @@ static void Client_drop(VSelf) {
     if (self->audio_rtp_udp_fd >= 0) close(self->audio_rtp_udp_fd);
     if (self->audio_rtcp_udp_fd >= 0) close(self->audio_rtcp_udp_fd);
     if (self->bc_udp_fd >= 0) close(self->bc_udp_fd);
+    free(self->vbuf);
+    if (self->has_talk) rtsp_talk_release(self);
 }
 
 impl(SmolRTSP_Droppable, Client);
@@ -365,6 +407,12 @@ static void Client_setup(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *r
             smolrtsp_respond(ctx, SMOLRTSP_STATUS_NOT_FOUND, "No backchannel");
             return;
         }
+        if (rtsp_talk_acquire(self) == 0) self->has_talk = true;
+        else {
+            printf("[talk] backchannel refused: another client is talking\n");
+            smolrtsp_respond(ctx, SMOLRTSP_STATUS_SERVICE_UNAVAILABLE, "Talkback in use");
+            return;
+        }
         if (setup_backchannel_transport(self, ctx, req) < 0) return;
     } else if (is_audio) {
         if (setup_audio_transport(self, ctx, req) < 0) return;
@@ -382,6 +430,14 @@ static void Client_setup(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *r
 static void Client_play(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *req) {
     VSELF(Client);
     (void)req;
+    /* From the next frame the encoder delivers, like a fresh single-client
+     * session used to start (the player waits for the next I-frame, <= 2 s);
+     * starting at an older I-frame in the ring would add that much latency
+     * for good. */
+    if (!self->is_playing) {
+        self->vseq = stream_video_next();
+        self->aseq = stream_audio_next();
+    }
     self->is_playing = true;
     smolrtsp_header(ctx, SMOLRTSP_HEADER_RANGE, "npt=now-");
     smolrtsp_respond_ok(ctx);
@@ -400,15 +456,54 @@ static void Client_unknown(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request 
     smolrtsp_respond(ctx, SMOLRTSP_STATUS_METHOD_NOT_ALLOWED, "Method Not Allowed");
 }
 
+/* Close the connection after this many wrong passwords, and wait this long
+ * before answering each one, so guessing over the LAN is slow. The wait
+ * blocks the whole server, which is serving nobody else anyway. */
+#define AUTH_MAX_FAILURES   5
+#define AUTH_FAIL_DELAY_SEC 1
+
+static void client_ip(const Client *self, char *out, size_t cap) {
+    snprintf(out, cap, "unknown");
+    if (self->addr.ss_family == AF_INET)
+        inet_ntop(AF_INET, &((const struct sockaddr_in *)&self->addr)->sin_addr, out, cap);
+}
+
 static SmolRTSP_ControlFlow Client_before(VSelf, SmolRTSP_Context *ctx,
                                            const SmolRTSP_Request *req) {
     VSELF(Client);
-    (void)self; (void)ctx;
     printf("[ak_rtsp] %s %s CSeq=%u\n",
            CharSlice99_alloca_c_str(req->start_line.method),
            CharSlice99_alloca_c_str(req->start_line.uri),
            req->cseq);
-    return SmolRTSP_ControlFlow_Continue;
+
+    /* OPTIONS stays open: clients probe with it before authenticating. Every
+     * other method (DESCRIBE, SETUP incl. the talkback backchannel, PLAY,
+     * TEARDOWN, unknown ones) needs a passed Digest on this connection. */
+    const SmolRTSP_Method method = req->start_line.method, options = SMOLRTSP_METHOD_OPTIONS;
+    if (!rtsp_auth_enabled() || self->authorized || SmolRTSP_Method_eq(&method, &options))
+        return SmolRTSP_ControlFlow_Continue;
+
+    CharSlice99 auth_val;
+    bool have = SmolRTSP_HeaderMap_find(&req->header_map, SMOLRTSP_HEADER_AUTHORIZATION, &auth_val);
+    rtsp_auth_result r = rtsp_auth_check(have ? auth_val.ptr : NULL, have ? auth_val.len : 0,
+                                         method.ptr, method.len, self->nonce);
+    char ip[64];
+    client_ip(self, ip, sizeof(ip));
+    if (r == RTSP_AUTH_OK) {
+        self->authorized = true;
+        printf("[auth] %s authenticated\n", ip);
+        return SmolRTSP_ControlFlow_Continue;
+    }
+    if (r == RTSP_AUTH_BAD) {
+        self->auth_failures++;
+        printf("[auth] %s: wrong credentials (%d/%d)\n", ip, self->auth_failures, AUTH_MAX_FAILURES);
+        sleep(AUTH_FAIL_DELAY_SEC);
+    }
+    smolrtsp_header(ctx, SMOLRTSP_HEADER_WWW_AUTHENTICATE,
+        "Digest realm=\"%s\", nonce=\"%s\", algorithm=MD5%s",
+        RTSP_AUTH_REALM, self->nonce, r == RTSP_AUTH_STALE ? ", stale=TRUE" : "");
+    smolrtsp_respond(ctx, SMOLRTSP_STATUS_UNAUTHORIZED, "Unauthorized");
+    return SmolRTSP_ControlFlow_Break;
 }
 
 static void Client_after(VSelf, ssize_t ret, SmolRTSP_Context *ctx,
@@ -480,103 +575,26 @@ static int send_frame_nalus(Client *client, uint8_t *data, size_t len,
     return ret;
 }
 
-/* Drain any frames queued in the VENC ring without sending them.
- * Called while waiting for a client in accept() so the ring doesn't wrap
- * and the next client gets a fresh stream starting near an I-frame. */
-void drain_venc_ring(void)
+/* Sends every frame this client hasn't had yet. -1 = drop the client. */
+static int send_video_frames(Client *client)
 {
-    struct venc_stream_req req;
-    memset(&req, 0, sizeof(req));
-    req.chn_id = 0;
-    req.len    = venc_max_frame_size(ENC_WIDTH, ENC_HEIGHT);
-
-    if (ioctl(g_chn0_fd, VENC_IOCTL_GET_STREAM, &req) == 0)
-        ioctl(g_chn0_fd, VENC_IOCTL_RELEASE_STREAM, &req);
-}
-
-static int send_video_frame(Client *client)
-{
-    struct venc_stream_req req;
-    int max_len = venc_max_frame_size(ENC_WIDTH, ENC_HEIGHT);
-
-    memset(&req, 0, sizeof(req));
-    req.chn_id = 0;
-    req.len    = max_len;
-
-    if (ioctl(g_chn0_fd, VENC_IOCTL_GET_STREAM, &req) < 0) {
-        if (errno == EAGAIN || errno == EFAULT || errno == EINTR) {
-            usleep(2000);
-            return 0;
+    stream_frame_t f;
+    int r;
+    while ((r = stream_video_get(&client->vseq, &client->vbuf, &client->vcap, &f)) != 0) {
+        if (r == 2) {
+            printf("[ak_rtsp] client fell behind, skipping to the newest I-frame\n");
+            continue;
         }
-        /* Unexpected error — drop this client, encoder keeps running */
-        perror("VENC_IOCTL_GET_STREAM");
-        fprintf(stderr, "[ak_rtsp] GET_STREAM errno=%d, dropping client\n", errno);
-        return -1;
-    }
-
-    void *data = (char *)g_venc_virt + (req.frame_offset - g_venc_phys);
-    uint64_t ms_ts = (uint64_t)req.ts_hi << 32 | (uint64_t)(uint32_t)req.ts_lo;
-    uint32_t rtp_ts = (uint32_t)(ms_ts * 90);
-
-    static int frame_count = 0;
-    /* Always log I-frames; log a heartbeat every ~10s (150 frames at 15fps) */
-    if (req.frame_type_raw == FRAME_TYPE_I || frame_count % 150 == 0)
-        printf("[ak_rtsp] frame#%d type=%s len=%d ts=%u\n",
-               frame_count,
-               req.frame_type_raw == FRAME_TYPE_I ? "I" :
-               req.frame_type_raw == FRAME_TYPE_P ? "P" : "B",
-               req.len, rtp_ts);
-    frame_count++;
-
-    /* Live active-bitrate log — accumulates encoded bytes over a window
-     * using the encoder's own ms_ts (not wall-clock time, so it stays
-     * accurate even if the process stalls briefly for some other reason).
-     *
-     * Window length is 2 full GOPs, not a flat 1s: with VBR+ rate control
-     * on a static/low-motion scene, I-frames are far larger than P-frames
-     * (confirmed on hardware: ~134KB I-frame vs. ~7-9KB P-frames on an
-     * unchanging scene) and a 1s window doesn't line up with the 2s GOP
-     * cycle at ENC_GOP=30/ENC_FPS=15 — so a plain 1s average alternated
-     * between an ~1850kbps "I-frame window" and an ~520kbps "P-frame-only
-     * window", both individually correct but neither representative of the
-     * actual sustained rate, and both looking alarmingly far from the
-     * 1536kbps target ceiling on their own. Averaging over 2 full GOPs
-     * guarantees at least one I-frame lands in every window, so the
-     * reported number reflects the real blended rate the target ceiling is
-     * actually meant to bound. */
-    static uint64_t bitrate_window_start_ms = 0;
-    static uint64_t bitrate_window_bytes    = 0;
-    static int      bitrate_window_frames   = 0;
-    const uint64_t bitrate_window_target_ms = (uint64_t)(ENC_GOP * 2) * 1000 / ENC_FPS;
-    if (bitrate_window_start_ms == 0) bitrate_window_start_ms = ms_ts;
-    bitrate_window_bytes += (uint64_t)req.len;
-    bitrate_window_frames++;
-    uint64_t window_elapsed_ms = ms_ts - bitrate_window_start_ms;
-    if (window_elapsed_ms >= bitrate_window_target_ms) {
-        double kbps = (double)(bitrate_window_bytes * 8) / (double)window_elapsed_ms;
-        printf("[ak_rtsp] bitrate: %.0f kbps (%d frames, %llu bytes over %llums, ~2 GOPs)\n",
-               kbps, bitrate_window_frames,
-               (unsigned long long)bitrate_window_bytes,
-               (unsigned long long)window_elapsed_ms);
-        bitrate_window_start_ms = ms_ts;
-        bitrate_window_bytes    = 0;
-        bitrate_window_frames   = 0;
-    }
-
-    int send_ret = send_frame_nalus(client, (uint8_t *)data, req.len, rtp_ts);
-
-    if (ioctl(g_chn0_fd, VENC_IOCTL_RELEASE_STREAM, &req) < 0) {
-        perror("VENC_IOCTL_RELEASE_STREAM");
-        return -1;
-    }
-    /* Over TCP a failed write means the send timed out (client stalled) or
-     * the peer is gone — and a timed-out write may have been partial, which
-     * desyncs the '$'-interleaved framing for the rest of the session.
-     * Drop the client rather than keep feeding it a corrupted stream. Over
-     * UDP a lost packet is just a lost packet; carry on. */
-    if (send_ret < 0 && client->is_tcp) {
-        fprintf(stderr, "[ak_rtsp] TCP send failed, dropping client\n");
-        return -1;
+        int send_ret = send_frame_nalus(client, client->vbuf, f.len, (uint32_t)(f.ts_ms * 90));
+        /* Over TCP a failed write means the send timed out (client stalled) or
+         * the peer is gone — and a timed-out write may have been partial, which
+         * desyncs the '$'-interleaved framing for the rest of the session.
+         * Drop the client rather than keep feeding it a corrupted stream. Over
+         * UDP a lost packet is just a lost packet; carry on. */
+        if (send_ret < 0 && client->is_tcp) {
+            fprintf(stderr, "[ak_rtsp] TCP send failed, dropping client\n");
+            return -1;
+        }
     }
     return 0;
 }
@@ -603,35 +621,30 @@ static int send_video_frame(Client *client)
  * L16 payload must be network (big-endian) byte order; our samples are
  * native (little-endian on ARM), so each sample is byte-swapped before
  * sending. */
-/* Returns 1 if a period was sent, 0 if there was nothing to send. */
-static int send_audio_frame(Client *client)
+/* Sends every mic period this client hasn't had yet. The timestamp is the
+ * client's random origin plus the period's position in the running sample
+ * count (stream.c), so a client that skipped ahead still has a timeline that
+ * matches the samples. */
+static void send_audio_frames(Client *client)
 {
-    if (!client->audio_rtp_transport) return 0;
+    if (!client->audio_rtp_transport) return;
 
-    static int16_t pcm[AUDIO_PERIOD_SAMPLES];
-    size_t n_samples = 0;
-    int got = audio_get_frame(pcm, AUDIO_PERIOD_SAMPLES, &n_samples);
-    if (got <= 0) return 0; /* 0 = nothing new yet, -1 = audio not running */
-
-    static uint16_t net_pcm[AUDIO_PERIOD_SAMPLES];
-    for (size_t i = 0; i < n_samples; i++)
-        net_pcm[i] = htons((uint16_t)pcm[i]);
-
-    static uint32_t audio_rtp_ts = 0;
-    static bool     audio_rtp_ts_init = false;
-    if (!audio_rtp_ts_init) {
-        audio_rtp_ts = (uint32_t)rand();
-        audio_rtp_ts_init = true;
+    int16_t  pcm[AUDIO_PERIOD_SAMPLES];
+    uint16_t net_pcm[AUDIO_PERIOD_SAMPLES];
+    size_t   n_samples = 0;
+    uint64_t pos = 0;
+    int r;
+    while ((r = stream_audio_get(&client->aseq, pcm, AUDIO_PERIOD_SAMPLES, &n_samples, &pos)) != 0) {
+        if (r == 2) continue;
+        for (size_t i = 0; i < n_samples; i++)
+            net_pcm[i] = htons((uint16_t)pcm[i]);
+        U8Slice99 payload = U8Slice99_new((uint8_t *)net_pcm, n_samples * sizeof(uint16_t));
+        if (SmolRTSP_RtpTransport_send_packet(
+                client->audio_rtp_transport,
+                SmolRTSP_RtpTimestamp_Raw(client->audio_ts_base + (uint32_t)pos),
+                true, U8Slice99_empty(), payload) == -1)
+            perror("send RTP/audio");
     }
-
-    U8Slice99 payload = U8Slice99_new((uint8_t *)net_pcm, n_samples * sizeof(uint16_t));
-    if (SmolRTSP_RtpTransport_send_packet(
-            client->audio_rtp_transport, SmolRTSP_RtpTimestamp_Raw(audio_rtp_ts),
-            true, U8Slice99_empty(), payload) == -1)
-        perror("send RTP/audio");
-
-    audio_rtp_ts += (uint32_t)n_samples;
-    return 1;
 }
 
 /* -------------------------------------------------------------------------
@@ -709,6 +722,16 @@ static void send_rtcp_reports(Client *client) {
  * never stall the loop. UDP clients are unaffected (separate sockets).
  * ------------------------------------------------------------------------- */
 #define CLIENT_SEND_TIMEOUT_SEC 3
+/* With auth on, a connection that hasn't authenticated by then is closed:
+ * the client slots are few (RTSP_MAX_CLIENTS), so idle strangers must not
+ * hold them. */
+#define AUTH_IDLE_TIMEOUT_SEC   20
+
+static uint32_t mono_sec(void) {
+    uint32_t sec = 0, nsec = 0;
+    ak_clock_get(CLOCK_MONOTONIC, &sec, &nsec);
+    return sec;
+}
 
 void handle_client(int client_fd, struct sockaddr_storage *client_addr,
                    socklen_t addr_len)
@@ -729,6 +752,9 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
     client.audio_rtcp_udp_fd = -1;
     client.bc_channel = -1;
     client.bc_udp_fd = -1;
+    client.audio_ts_base = (uint32_t)rand();
+    rtsp_auth_new_nonce(client.nonce);
+    uint32_t connected_at = mono_sec();
 
     SmolRTSP_Controller controller = DYN(Client, SmolRTSP_Controller, &client);
     SmolRTSP_Writer writer = smolrtsp_fd_writer(&client_fd);
@@ -746,10 +772,20 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
         pfds[1].fd      = client.bc_udp_fd;     /* -1 is ignored by poll() */
         pfds[1].events  = POLLIN;
         pfds[1].revents = 0;
-        /* Playing without a video track (e.g. a backchannel-only talk
-         * session): nothing paces the loop, so wait a little instead of
-         * spinning. */
-        int timeout = !client.is_playing ? 5000 : (client.nal_transport ? 0 : 10);
+        /* Playing: wake every 10 ms for new frames from stream.c's rings
+         * (one every 66 ms at 15 fps, a mic period every 32 ms). */
+        int timeout = !client.is_playing ? 5000 : 10;
+        if (rtsp_auth_enabled() && !client.authorized) {
+            if (client.auth_failures >= AUTH_MAX_FAILURES) {
+                printf("[auth] too many failures, closing\n");
+                break;
+            }
+            if (mono_sec() - connected_at >= AUTH_IDLE_TIMEOUT_SEC) {
+                printf("[auth] not authenticated within %d s, closing\n", AUTH_IDLE_TIMEOUT_SEC);
+                break;
+            }
+            timeout = 1000;
+        }
         int poll_ret = poll(pfds, 2, timeout);
 
         if (poll_ret < 0) {
@@ -843,21 +879,12 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
         }
 
         if (client.is_playing) {
-            if (client.nal_transport) {
-                if (send_video_frame(&client) < 0) {
-                    printf("[ak_rtsp] Error sending frame, closing\n");
-                    break;
-                }
-            } else {
-                /* No video track SETUP: keep the VENC ring drained so it
-                 * doesn't wrap (send_frame_nalus() would dereference the
-                 * NULL transport). */
-                drain_venc_ring();
+            /* no video track SETUP (e.g. backchannel-only talk): nothing to send */
+            if (client.nal_transport && send_video_frames(&client) < 0) {
+                printf("[ak_rtsp] Error sending frame, closing\n");
+                break;
             }
-            /* Drain every queued audio period, not just one: a blocking
-             * I-frame write can take longer than one 32 ms period. */
-            while (send_audio_frame(&client) > 0)
-                ;
+            send_audio_frames(&client);
             send_rtcp_reports(&client); /* no-op for tracks not yet SETUP, or off-interval */
         }
     }
@@ -865,4 +892,72 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
     VCALL(DYN(Client, SmolRTSP_Droppable, &client), drop);
     close(client_fd);
     printf("[ak_rtsp] Client connection closed\n");
+}
+
+/* -------------------------------------------------------------------------
+ * Several clients: one thread per session, up to RTSP_MAX_CLIENTS.
+ * ------------------------------------------------------------------------- */
+static pthread_mutex_t g_clients_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_clients;
+
+typedef struct { int fd; struct sockaddr_storage addr; socklen_t len; } client_arg_t;
+
+static void *client_thread(void *p)
+{
+    client_arg_t a = *(client_arg_t *)p;
+    free(p);
+    handle_client(a.fd, &a.addr, a.len);
+    pthread_mutex_lock(&g_clients_lock);
+    g_clients--;
+    pthread_mutex_unlock(&g_clients_lock);
+    return NULL;
+}
+
+/* All slots taken: answer the first request with 503 (with its CSeq, so the
+ * client reports it instead of timing out) and close. Waits at most 1 s. */
+static void reject_busy(int fd)
+{
+    char buf[1024];
+    struct timeval tv = { 1, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+    unsigned cseq = 0;
+    if (n > 0) {
+        buf[n] = 0;
+        char *c = strcasestr(buf, "\nCSeq:");
+        if (c) cseq = (unsigned)strtoul(c + 7, NULL, 10);
+    }
+    char resp[128];
+    int len = snprintf(resp, sizeof(resp), "RTSP/1.0 503 Service Unavailable\r\nCSeq: %u\r\n\r\n", cseq);
+    if (write(fd, resp, len) < 0) {}
+    close(fd);
+}
+
+void rtsp_accept_client(int fd, struct sockaddr_storage *addr, socklen_t len)
+{
+    pthread_mutex_lock(&g_clients_lock);
+    bool full = g_clients >= RTSP_MAX_CLIENTS;
+    if (!full) g_clients++;
+    pthread_mutex_unlock(&g_clients_lock);
+    if (full) {
+        printf("[ak_rtsp] %d clients already, refusing another\n", RTSP_MAX_CLIENTS);
+        reject_busy(fd);
+        return;
+    }
+    client_arg_t *a = malloc(sizeof(*a));
+    pthread_t t;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&at, 256 * 1024);   /* SDP/request buffers + SmolRTSP's allocas */
+    if (a) { a->fd = fd; memcpy(&a->addr, addr, len); a->len = len; }
+    if (!a || pthread_create(&t, &at, client_thread, a) != 0) {
+        perror("[ak_rtsp] client thread");
+        free(a);
+        close(fd);
+        pthread_mutex_lock(&g_clients_lock);
+        g_clients--;
+        pthread_mutex_unlock(&g_clients_lock);
+    }
+    pthread_attr_destroy(&at);
 }

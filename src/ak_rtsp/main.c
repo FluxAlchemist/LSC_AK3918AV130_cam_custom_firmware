@@ -26,6 +26,8 @@
 #include "venc.h"
 #include "audio.h"
 #include "rtsp.h"
+#include "rtsp_auth.h"
+#include "stream.h"
 #include "version.h"
 
 /* -------------------------------------------------------------------------
@@ -198,12 +200,18 @@ int main(int argc, char **argv)
 
     int         no_isp_init       = 0;
     const char *grab_then_exit    = NULL;
+    const char *auth_conf         = RTSP_AUTH_CONF;
+    const char *tune_conf         = TUNE_CONF;
     int i;
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--no-isp-init") == 0) {
             no_isp_init = 1;
         } else if (strcmp(argv[i], "--grab-then-exit") == 0 && i + 1 < argc) {
             grab_then_exit = argv[++i];
+        } else if (strcmp(argv[i], "--auth-conf") == 0 && i + 1 < argc) {
+            auth_conf = argv[++i];   /* test setups; default RTSP_AUTH_CONF */
+        } else if (strcmp(argv[i], "--tune-conf") == 0 && i + 1 < argc) {
+            tune_conf = argv[++i];   /* test setups; default TUNE_CONF */
         }
     }
 
@@ -299,6 +307,14 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    /* Saved tuning over the defaults: AE, night, ISP and audio all run now. */
+    control_load_tuning(tune_conf);
+    rtsp_auth_load(auth_conf);
+
+    /* From here on the pump is the only reader of the encoder and the mic;
+     * every client reads its copies (stream.c). */
+    if (stream_start() < 0) goto err;
+
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) { perror("socket"); goto err; }
 
@@ -325,10 +341,6 @@ int main(int argc, char **argv)
         pfd.fd     = server_fd;
         pfd.events = POLLIN;
 
-        /* While waiting for a client, drain the VENC ring so it doesn't wrap.
-         * anyka_ipc polls GET_STREAM continuously even without a connected client.
-         * Without draining, the ring wraps in ~3s at 2Mbps (ENC_VENC_SIZE=777KB),
-         * and the next client would need up to one GOP (2s) to sync to an I-frame. */
         if (g_grab_request) {
             g_grab_request = 0;
             char path[64];
@@ -336,24 +348,17 @@ int main(int argc, char **argv)
             vi_grab_sub_frame(path);
         }
 
-        /* 10 ms, not 0: GET_STREAM on the O_NONBLOCK channel fd returns
-         * EAGAIN immediately, so a zero timeout made this loop spin a full
-         * CPU core whenever no client was connected — on a single 400 MHz
-         * ARM926 that also runs WiFi and the AE/night threads. One frame
-         * arrives every ~66 ms at 15 fps and the ring holds ~3 s, so a 10 ms
-         * wait loses nothing. */
-        int p = poll(&pfd, 1, 10);
+        /* The encoder's ring is drained by stream.c's pump, client or not, so
+         * this only waits for connections (and the SIGUSR1 grab above). */
+        int p = poll(&pfd, 1, 500);
         if (p < 0 && errno != EINTR) { perror("poll"); continue; }
-        if (p <= 0) {
-            drain_venc_ring();
-            continue;
-        }
+        if (p <= 0) continue;
 
         struct sockaddr_storage client_addr;
         socklen_t addr_len = sizeof(client_addr);
         int client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &addr_len);
         if (client_fd < 0) { perror("accept"); continue; }
-        handle_client(client_fd, &client_addr, addr_len);
+        rtsp_accept_client(client_fd, &client_addr, addr_len);
     }
 
     close(server_fd);

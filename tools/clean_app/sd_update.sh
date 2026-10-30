@@ -10,8 +10,11 @@
 #
 # Card layout (all optional; each item is renamed .done or .failed afterwards):
 #   ak_update/wpa_supplicant.conf   -> /etc/config/wpa_supplicant.conf (WiFi recovery)
-#   ak_update/ak_setup.conf         -> /etc/config/ak_setup.conf (telnet=0/1, ftp=0/1)
+#   ak_update/ak_setup.conf         -> /etc/config/ak_setup.conf (replaces the whole file:
+#                                      telnet=, ftp=, hostname=, rtsp_user= + rtsp_ha1=)
 #   ak_update/reset_password        (empty file) root password back to "admin"
+#   ak_update/reset_rtsp            (empty file) remove the stream login: RTSP open again
+#   ak_update/reset_tuning          (empty file) remove the saved image/audio tuning: defaults again
 #   ak_update/app.squashfs          APP image to flash, exactly 5,242,880 bytes
 #   ak_update/app.squashfs.md5      its MD5 (required; "hash" or "hash  name")
 #   ak_update/force                 skip the same-unit module check (not the others)
@@ -72,6 +75,21 @@ if [ -f $U/reset_password ]; then
     if grep -q "^root:$HASH:" /etc/config/shadow && { [ ! -f /etc/config/passwd ] || grep -q '^root:x:' /etc/config/passwd; }; then
         log "root password reset to admin"; done_as $U/reset_password done
     else log "FAILED to reset password"; done_as $U/reset_password failed; fi
+fi
+if [ -f $U/reset_rtsp ]; then
+    C=/etc/config/ak_setup.conf
+    [ -f $C ] && sed -i '/^rtsp_user=/d; /^rtsp_ha1=/d' $C
+    sync
+    if [ ! -f $C ] || ! grep -q -e '^rtsp_user=' -e '^rtsp_ha1=' $C; then
+        log "stream login removed (RTSP without password)"; done_as $U/reset_rtsp done
+    else log "FAILED to remove the stream login"; done_as $U/reset_rtsp failed; fi
+fi
+if [ -f $U/reset_tuning ]; then
+    rm -f /etc/config/ak_rtsp_tune.conf
+    sync
+    if [ ! -f /etc/config/ak_rtsp_tune.conf ]; then
+        log "saved tuning removed (defaults)"; done_as $U/reset_tuning done
+    else log "FAILED to remove the saved tuning"; done_as $U/reset_tuning failed; fi
 fi
 
 # --- APP image ---

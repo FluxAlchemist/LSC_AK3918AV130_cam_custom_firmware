@@ -24,6 +24,9 @@ namespace serial_console_dotnet.Services
         public bool ShowTimestamps { get; set; } = true;
         public string FtpUsername { get; set; } = "root";
         public string FtpPassword { get; set; } = "";
+        // Camera Tuning tab: ak_rtsp stream login (empty user = no auth)
+        public string RtspUser { get; set; } = "";
+        public string RtspPassword { get; set; } = "";
         public List<string> CommandHistory { get; set; } = new List<string>();
         
         // Explorer Layout Settings

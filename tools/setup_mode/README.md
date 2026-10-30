@@ -7,8 +7,9 @@ saves the settings and restarts on your WiFi. Design, findings and test results:
 [docs/sd_card_ap_setup.md](../../docs/sd_card_ap_setup.md).
 
 **Status (2026-10-30):** working on hardware (one unit: four installs from stock, 0 flash retries)
-and passing the emulated end-to-end test (57/57). The page sets home WiFi, the root password,
-Telnet/FTP and a device name (`IPC-<name>`, what the router shows). Soft tones and LED patterns
+and passing the emulated end-to-end test (64/64). The page sets home WiFi, the root password,
+Telnet/FTP, a device name (`IPC-<name>`, what the router shows) and an optional stream
+user/password (RTSP Digest in ak_rtsp; emulated test only so far). Soft tones and LED patterns
 report progress (trigger, AP ready, each step, busy, writing flash, success, error;
 `sound=off` in `_ht_ap_mode.conf` or the page's button mutes them).
 
