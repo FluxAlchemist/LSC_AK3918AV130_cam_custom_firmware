@@ -115,12 +115,13 @@ diff -r --no-dereference new rt > /dev/null && echo "round trip: identical" || {
 # per-unit and stock-copied files byte-identical to the stock dump
 BAD=0
 for f in $(cd rt && find . -type f | sort); do
-    case $f in ./sbin/main.sh|./sbin/sd_update.sh|./bin/ak_rtsp|./bin/flash_tool) continue ;; esac
+    case $f in ./sbin/main.sh|./sbin/sd_update.sh|./bin/ak_rtsp|./bin/flash_tool|./bin/webd) continue ;; esac
     cmp -s "rt/$f" "stock/$f" || { echo "DIFFERS from stock: $f"; BAD=1; }
 done
 [ $BAD = 0 ] && echo "all stock-derived files byte-identical to the dump"
 [ $BAD = 0 ] || exit 1
 cmp -s rt/bin/ak_rtsp "$AKRTSP" && echo "bin/ak_rtsp = input binary"
+[ "$WEBD" = none ] || { cmp -s rt/bin/webd "$WEBD" && echo "bin/webd = input binary"; }
 
 # --- pad + outputs ---
 TS=$(date +%Y%m%d_%H%M%S)
