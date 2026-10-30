@@ -1,8 +1,11 @@
 # SD-Card Setup Mode (AP + Phone Setup Page) — Findings & Design
 
-> **Status: DESIGN ONLY (2026-10-30).** Nothing here is built or hardware-tested yet. The
-> findings in §1 are from reading the stock firmware and our patched APP; the hardware tests
-> in §4 still have to be run before any of it is relied on.
+> **Status (2026-10-30): BUILT, tested on the PC, not yet on hardware.** `setupd`, the card's
+> entry script, the on-camera build pipeline and the card builder exist (§3, §7). The whole
+> flow passes 47 checks in an emulated run on the PC (real ARM binaries under qemu against
+> this unit's stock dump, §7.3). The hardware tests in §4 (T2–T5, T7, T8) are still to be run;
+> T1 (hostapd) and T6 (clean image) passed. The SD-card update hook (§3.6 item 7) is
+> hardware-tested.
 
 Goal: install or update this firmware **starting from a stock camera, with no UART and no
 telnet**. Put files on a MicroSD card, power the camera on, and it starts its own WiFi access
@@ -121,8 +124,23 @@ crypto, no RADIUS/EAP/WPS. Build notes:
   comes from the card or from the phone.
 - **There is a hardware watchdog.** Stock `/usr/bin/watchdog` opens `/dev/watchdog` and sends
   `WDIOC_KEEPALIVE`. Anything that replaces it (the clean image's init, or setup mode once it
-  stops the vendor chain) must keep feeding `/dev/watchdog`, or stop it cleanly. Stock's own
-  updater uses `killall -12 watchdog` before flashing (T4).
+  stops the vendor chain) must keep feeding `/dev/watchdog`. It can't be stopped cleanly
+  (below). Stock's own updater uses `killall -12 watchdog` before flashing, which only stops
+  the daemon's process checks; it keeps feeding (§6).
+- **The watchdog driver (`ak_top_wdt`), disassembled 2026-10-30** from the stock KERNEL
+  partition (kernel 4.4.302-cip94; the xz stream at offset 15692 of `mtdblock4.bin`; it is a
+  legacy misc device, minor 130, so `/sys/class/watchdog` is empty):
+  - `open` does `test_and_set_bit` with IRQs off and returns **`-EBUSY` if it is already
+    open: one opener at a time**. So no second feeder can run beside the vendor daemon.
+  - Every successful `open` (re)starts and feeds the timer; so does any `write()` and
+    `WDIOC_KEEPALIVE`.
+  - `nowayout` is **1** (built-in default; not overridden on the kernel command line):
+    `release` never stops the timer, and writing `V` doesn't either. The board resets ~7 s
+    after the last feed (measured, §3.6).
+  - The timer only starts at the first open. Stock opens it late (`start_service`, after the
+    AP hook), so nothing is armed while the hook runs.
+  - Consequence for setup mode: the vendor daemon must never open it (§3.2 stubs it), or be
+    killed and replaced within ~6 s (the feeder's `--takeover` fallback).
 - **The card is unmounted right after the hook** (`umount -l /mnt`). Our script runs before
   that, so it must keep its own handle on the card (bind mount, §3.2).
 - **`ethernet.sh` may call the hook up to 3 times** (if `wlan0` doesn't appear), and `wifi_stop`
@@ -143,8 +161,9 @@ crypto, no RADIUS/EAP/WPS. Build notes:
 - Everything the flash step needs outside our own binaries is busybox in ROOTFS (`/bin/busybox`;
   `/usr/sbin/udhcpd`, `telnetd` and `killall` are only links to it): `mount`, `md5sum`, `dd`,
   `sync`, `reboot`, `killall`, `mkpasswd`, `setsid`, `udhcpd`. **There is no `httpd`** in this busybox.
-- Stock's own updater (`update_tmp.sh`) stops the watchdog with `killall -12 watchdog` and then
-  kills `anyka_ipc` before it flashes, which suggests that is a safe way to stop it (to verify, §4).
+- Stock's own updater (`update_tmp.sh`) sends `killall -12 watchdog` and then kills `anyka_ipc`
+  before it flashes. SIGUSR2 only stops the daemon's process checks; it keeps feeding the
+  hardware watchdog (§6). Setup mode doesn't need it: the vendor watchdog never starts (§3.2).
 
 ---
 
@@ -180,93 +199,157 @@ Guard rails, since this is a new step:
 
 ---
 
-## 3. Proposed design
+## 3. Design (implemented 2026-10-30)
+
+Code: `tools/setup_mode/` (`setupd/`, `card/`, build and test scripts, see §7) and
+`tools/clean_app/assemble_app.sh` (the image file list, shared with the PC build).
 
 ### 3.1 What goes on the card
 
+Made by `tools/setup_mode/make_card.sh` (§7.2). FAT32.
+
 ```
-/_ht_ap_mode.conf          flag + hostapd config (< 1 KB): ssid=, wpa_passphrase=, channel=
-/hostapd                   entry script (LF, #!/bin/sh) -- the hook runs this
+/_ht_ap_mode.conf          flag + AP settings (< 1 KB): ssid=, wpa_passphrase=, channel=
+/hostapd                   entry script (LF, #!/bin/sh): the stock hook runs this
 /ak_setup/
-    hostapd_real           static hostapd 2.11 (+ libnl-tiny), rebuilt reproducibly in-repo
-    setupd                 static web + DNS server (zig cc, like ak_rtsp), see 3.3
-    flash_tool             existing erase/write/verify tool (src/ak_rtsp/flash_tool.c)
-    mksquashfs             static squashfs-tools build (gzip) to assemble the image on the camera
+    setupd                 static web + DNS server, step runner, watchdog feeder (§3.3)
+    hostapd_real           static hostapd 2.11 (+ libnl-tiny), build_hostapd.sh
+    mksquashfs             static squashfs-tools 4.6.1, gzip only (§3.4)
+    setup.sh               the install steps (§3.4)
+    assemble_app.sh        the clean APP file list (shared with build_clean_app.sh)
     udhcpd.conf            172.14.10.10-.50, router + DNS = 172.14.10.1
-    payload.tar            our side of the clean APP (§3.6) + MD5SUMS, same for every unit
-    setup.log              written by the camera (progress + errors)
-/original_firmware/        backup is written here (restore.sh already expects this path)
+    MD5SUMS                of the six files above (checked by /hostapd after copying to RAM)
+    payload/               our side of the clean APP, the same for every unit:
+        bin/ak_rtsp  bin/flash_tool  sbin/main.sh  sbin/sd_update.sh  MD5SUMS
+    allow_untested         (optional, empty) allow install on an untested kernel build
+    setup.log              written by the camera (synced per line)
+    build/app.squashfs     written by the camera: the image it built (+ .md5); usable later
+                           as ak_update/app.squashfs for the SD update hook
+/original_firmware/        backup: mtdblock0-7.bin + MD5SUMS (restore.sh's layout)
 ```
 
-`_ht_ap_mode.conf` doubling as the hostapd config means the user only edits one small text file
-(AP name and password). Release zips ship it with a placeholder password the user must change;
-the entry script refuses passwords shorter than 8 characters (WPA2 minimum) and the default one.
+The release card ships `_ht_ap_mode.conf` with `wpa_passphrase=CHANGE-THIS-PASSWORD`; the
+entry script refuses that value and anything shorter than 8 characters, and then leaves the
+stock boot alone (LED error blink, reason in `ak_setup/setup.log`).
 
-### 3.2 The entry script (`/hostapd`)
+### 3.2 The entry script (`/hostapd`, `tools/setup_mode/card/hostapd`)
 
-Runs inside `wifi_driver.sh`, so it does only the quick parts and backgrounds the rest:
+Runs inside `wifi_driver.sh ap` (wlan0 already at 172.14.10.1, stock udhcpd running), so it
+does the quick parts and returns in ~2 s:
 
-1. Lock: if `/tmp/ak_setup/pid` names a live process, just make sure `hostapd_real` runs and exit 0
-   (covers the 3-try loop and its `killall hostapd`).
-2. `mkdir /tmp/sd && mount --bind /mnt /tmp/sd`, so the card stays reachable after `service.sh`
-   runs `umount -l /mnt`. Open `/tmp/sd/ak_setup/setup.log`.
-3. Copy `hostapd_real`, `setupd`, `flash_tool` and `udhcpd.conf` to `/tmp/ak_setup/` (run from RAM,
-   not from the card).
-4. Replace stock's `udhcpd` (its range includes the camera's own IP) with ours.
-5. Start `hostapd_real -B /etc/config/hostapd.conf` (the copy of the flag file).
-6. `setsid` the supervisor (the rest of the script) and return 0, so boot continues.
-7. Supervisor: once `/usr/bin/watchdog` appears, stop it like stock's updater
-   (`killall -12 watchdog`), then kill `anyka_ipc` and the rest of the vendor chain.
-   Setup mode has no camera function. This frees RAM and stops the main app from touching
-   `wlan0` or `telnetd`. Start `setupd`. LED: slow blink = "waiting for phone".
+1. No `wlan0` → exit (ethernet.sh retries the driver). Already ran (`mkdir /tmp/ak_setup`
+   fails) → only restart hostapd if it died, exit. Idempotent across the 3-try loop.
+2. `mount -o bind /mnt /tmp/sd`: the card stays reachable after service.sh's `umount -l /mnt`.
+3. Copy the six tools to `/tmp/ak_setup`, check the RAM copies against `ak_setup/MD5SUMS`,
+   link the busybox applets that only exist under `/usr/bin` (`md5sum`, `cut`, `cmp`, ...)
+   into `/tmp/ak_setup/bin`.
+4. Parse and check `_ht_ap_mode.conf` (CRLF tolerated). Any failure up to here → exit
+   **before** touching anything, so the camera boots stock as usual.
+5. **Stub the vendor daemons**: `mount -o bind /tmp/ak_setup/setupd` over `/usr/bin/watchdog`,
+   `cmdserver`, `msgserver`, `anyka_ipc`. Run under those names setupd just exits 0, so
+   stock's `start_service` (which runs after the hook) starts nothing: no vendor watchdog holding
+   the single-open `/dev/watchdog`, no `anyka_ipc` taking RAM or `wlan0`, nothing executing
+   from `/usr`. (File-over-file bind mounts work with this busybox/kernel, checked 2026-10-30.)
+6. **Start our watchdog feeder** (`setupd wdt`, from `/tmp`, `setsid`, ignores every signal
+   but SIGKILL, nice -10, `WDIOC_KEEPALIVE` every 1 s, never writes `V`). If the watchdog stub
+   failed, it runs as `wdt --takeover` instead: it waits for the vendor daemon to appear
+   (opening first would make the vendor's open fail, with unknown results), SIGKILLs it and
+   reopens every 20 ms until it gets the device (the open itself feeds), well inside the ~7 s.
+7. Start `hostapd_real` with a config generated from the flag file (WPA2-PSK/CCMP, 802.11n)
+   and our udhcpd (stock's pool includes the camera's own .1).
+8. Start `setupd serve` (setsid) and return 0.
 
-### 3.3 The setup page (`setupd`)
+The stock `drop_caches.sh` loop keeps running (harmless; it runs from `/tmp`).
+`killall -12 watchdog` is no longer needed: the vendor watchdog never starts.
 
-A small static C program (same `zig cc -target arm-linux-musleabi -static` toolchain), because
-busybox has no `httpd` and parsing form POSTs in shell is fragile for passwords:
+### 3.3 The setup server (`setupd`, `tools/setup_mode/setupd/`)
 
-- **HTTP on :80**: one page and a `/status` JSON endpoint the page polls.
-- **DNS on :53** that answers every name with `172.14.10.1`, plus redirects for the phone OS
-  captive-portal probes (`/generate_204`, `/hotspot-detect.html`, …), so the page opens by itself
-  when the phone joins. Fallback: browse to `http://172.14.10.1/`.
-- Form fields (v1):
-  - home WiFi SSID + password (optional scan list from `iwlist wlan0 scan`, if it works while in
-    AP mode; manual entry always available);
-  - root password for telnet/FTP (stored as an MD5-crypt hash made with busybox `mkpasswd`, run
-    with the password on stdin, never on a command line or through a shell);
-  - checkboxes: enable telnet, enable FTP;
-  - reserved for later: RTSP user/password (issue #6), hostname, static IP.
-- Shows: what was detected (kernel, sensor, module set; or "unsupported unit → backup only"),
-  and whether a backup already exists.
-- Input checks: SSID 1–32 bytes, WPA password 8–63 printable ASCII; reject `"`, `\` and newlines
-  in anything written into `wpa_supplicant.conf`.
+One static C program (zig cc, arm-linux-musleabi, arm926ej-s, 125 KB), single-threaded
+`poll()` loop:
 
-### 3.4 What happens after "Install"
+- **HTTP :80**: `/` = the page (`page.html`, embedded at build time; no external resources,
+  works on a phone, light/dark). `GET /api/status` = JSON (phase, steps with state/percent/
+  message, unit info, last 60 log lines, which buttons apply). `POST /api/install`,
+  `/api/backup`, `/api/retry`, `/api/restore`, `/api/reboot`.
+- **Captive portal**: every other path, and `/` with a foreign `Host:`, gets a `302` to
+  `http://172.14.10.1/` (Android `generate_204`, Apple `hotspot-detect.html`, Windows
+  `connecttest.txt`, ...). **DNS :53** answers every A query with 172.14.10.1 (TTL 10 s) and
+  other types with an empty NOERROR. udhcpd hands out 172.14.10.1 as router and DNS.
+- **Form**: home WiFi SSID (1–32 bytes) + password (8–63 printable ASCII, or empty for an open
+  network), root password twice (6–64 chars, no control characters), Telnet / FTP checkboxes.
+  Kept in RAM only, never logged.
+- **Unit check** at start (`setup.sh detect`): partition layout from `/proc/mtd` (8 partitions,
+  APP 5 MiB at mtd7), the modules and files the clean image needs, a sensor driver, the payload's
+  MD5SUMS, and the kernel string against the tested list. Anything missing → **backup only**
+  (the page says why). An untested kernel build → backup only unless the card has
+  `ak_setup/allow_untested`.
+- **Settings are written by setupd itself** (step 6 below), so passwords never pass through a
+  shell, a command line or the environment:
+  - `wpa_supplicant.conf`: SSID **as hex** (any bytes, nothing to escape), passphrase quoted
+    (wpa_supplicant takes everything up to the *last* `"` on the line, so `"`, `\` and `#` in
+    it are fine), mode 0600.
+  - `shadow`: root's hash replaced, other lines and fields kept. The hash comes from
+    `busybox mkpasswd -m md5 -P 0` with the password on a pipe (it strips the newline: checked
+    against `openssl passwd -1`), and setupd re-checks it with `crypt()` before writing.
+  - `ak_setup.conf`: `telnet=0|1`, `ftp=0|1` (read by our main.sh).
+  - Each file: write `.new`, fsync, rename, fsync the directory, read back and compare.
+- **LED** (`state_led`, kernel `timer` trigger, so it keeps blinking with no process): 1 s blink
+  = waiting for the phone, 200 ms = working, 100 ms = writing flash, short flash every second =
+  failed, solid = done/restarting.
+- **Sweep**: every 2 s (first 2 min), then every 30 s, SIGKILLs any process whose executable is
+  under `/usr` (the partition being overwritten), except the vendor watchdog (left to `--takeover`).
 
-| Step | Action | LED |
+### 3.4 The steps after "Install" (`setup.sh`, one at a time, driven by setupd)
+
+`setup.sh` runs from `/tmp` with ROOTFS busybox only. It reports with `@msg`, `@pct`, `@info`,
+`@error`, `@dirty` lines on stdout; setupd also parses `mksquashfs -percentage` and flash_tool's
+`Erasing:`/`Writing:` progress for the percentage bar, and logs everything else to the card.
+
+| # | Step | What it does |
 |---|---|---|
-| 1 | Write `/etc/config/wpa_supplicant.conf` and `/etc/config/ak_setup.conf` (CONFIG jffs2: survives the APP flash) and `sync` | fast blink |
-| 2 | If `/tmp/sd/original_firmware/` has no complete backup: dump `mtdblock0..7` there + `MD5SUMS`, `sync`, re-read and verify | fast blink |
-| 3 | Check `payload.tar` against its MD5SUMS; stage per-unit files from `/usr` + payload in `/tmp`; `mksquashfs`; pad to 5,242,880 bytes; loop-mount and verify (§2) | fast blink |
-| 4 | `flash_tool <image> /dev/mtd7` (erase/write/read-back per 4 KB, with retries), then an independent `md5sum /dev/mtd7` | very fast blink |
-| 5 | Success: rename `/_ht_ap_mode.conf` → `/_ht_ap_mode.conf.done` on the card, write `setup.log`, `sync`, unmount | solid on |
-| 6 | `reboot -f`; the page says to unplug/replug if the camera doesn't come back within ~1 min | — |
+| 1 | backup | `original_firmware/` absent → read `/dev/mtd0..7` to `original_firmware.tmp/`, each read twice (file + an independent second read of the device must have the same MD5; up to 3 tries), write `MD5SUMS`, drop caches, `md5sum -c` re-read from the card, then rename to `original_firmware/`. Needs 12 MB free. An existing backup is **kept** if `MD5SUMS` verifies and its UBOOT/DTB/KERNEL/ROOTFS copies equal the flash (this project never writes those, so it is this unit's). Same but no `MD5SUMS` (the backup on this camera's card today) → kept, `MD5SUMS` added (CONFIG/APP can't be compared with the flash, they legitimately change). Anything else (another unit's, damaged) → moved to `original_firmware.oldN`, never deleted, and a fresh backup is written. |
+| 2 | unit | Copy this unit's files **from the mounted `/usr`** with `assemble_app.sh`, plus the payload (MD5SUMS checked again); needs 16 MB free RAM. |
+| 3 | build | `mksquashfs stage app.squashfs -comp gzip -b 131072 -noappend -all-root -processors 1 -mem 8M -percentage` |
+| 4 | verify | Pad with 0xFF to 5,242,880 bytes; MD5; **the same checks as `sd_update.sh`** (loop-mount, `sbin/main.sh` present, every module shared with `/usr` byte-identical, `ak_isp.ko` + WiFi driver present); round trip: every staged file, link and directory is in the image unchanged and the entry counts match; payload files match their MD5SUMS. Then frees the stage and saves a copy to `ak_setup/build/app.squashfs` (+ `.md5`). |
+| 5 | flash | Image still matches its MD5, watchdog feeder alive, nothing running from `/usr` (else killed). `flash_tool` (the proven `086bd8c1` from the payload) → `/dev/mtd7`, up to 3 tries, each checked with an independent `md5sum /dev/mtd7`. `@dirty 1` before the first write, `@dirty 0` once verified. |
+| 6 | settings | setupd writes `/etc/config/wpa_supplicant.conf`, `shadow`, `ak_setup.conf` (§3.3); CONFIG is jffs2 and not touched by the flash. Only after a verified flash. |
+| 7 | finish | Rename `_ht_ap_mode.conf` → `.done`, last log line, sync, unmount the card, `reboot -f`; if that is ignored for 10 s, SIGKILL the feeder so the hardware watchdog resets the board (~7 s). |
 
-Failure at step 4: **no reboot**. The flag stays, the page and the log show the error, and "retry"
-and "restore stock APP" (same flash path, using the backup) buttons appear. The LED shows a
-distinct error pattern (red blink).
+**Why the unit's files come from the mounted `/usr`, not from unpacking the backup:** the
+mounted `/usr` *is* the APP partition (its bytes are what was just backed up and verified as
+`mtdblock7.bin`), so the content is the same either way. Copying needs no xz support in our
+squashfs-tools (stock APP is xz), no ~6 MB unpacked copy in RAM next to the stage, and no extra
+step; the verify step then checks the result against `/usr` itself. (On a unit that already runs
+an earlier install it copies that install's per-unit files, which are the unit's own too.)
 
-From step 4 on, nothing is run from `/usr` (it is being overwritten). Everything runs from
-`/tmp` or `/bin`, and the LED runs on the kernel timer.
+**mksquashfs on 45 MB of RAM**: unpatched mksquashfs 4.6 refuses to run below 64 MB of physical
+memory (`SQUASHFS_LOWMEM`, "requires more physical memory than is available"). The build lowers
+that floor to 16 MB, and `setup.sh` passes `-mem 8M`. The image holds ~8 MB of files, so its
+caches never get near that.
 
-"Save settings only" (no image, or the user doesn't want to flash): steps 1, 5, 6.
+**Failure handling.** A failing step stops the run; the page shows the error, the log opens,
+and the buttons that apply appear:
+- **Retry** reruns from the failed step (earlier steps are kept; after a failed flash the
+  verified image is still in RAM).
+- **Restore stock firmware** (when a verified/kept backup exists): checks
+  `original_firmware/mtdblock7.bin` against `MD5SUMS`, its squashfs magic and that it
+  loop-mounts with `sbin/main.sh` (the module comparison is skipped: `/usr` may be the
+  half-written partition), then flashes it the same way. The flag file stays, so setup starts
+  again on the next boot unless the card is removed.
+- **Restart camera**, refused while the APP partition is partly written (`@dirty`).
+- **Back up only** (also the only choice on an unsupported unit): step 1, then done.
+
+Restoring stock from **our clean image** (outside setup mode) is the SD update hook:
+`original_firmware/mtdblock7.bin` as `ak_update/app.squashfs` + its MD5 (§3.6 item 7; T8a).
 
 ### 3.5 Not re-running on every boot
 
-- The flag file is renamed only after a verified flash (or a settings-only save). With no
-  `/_ht_ap_mode.conf`, the hook does nothing and the camera boots normally on the home WiFi.
+- The flag file is renamed only after a verified flash and saved settings. With no
+  `/_ht_ap_mode.conf`, the hook does nothing (stock) and the clean image never looks at it.
 - A leftover `/hostapd` without the flag does nothing (it is only copied when the flag exists).
-- To run setup again later (new image, changed password): rename `.done` back.
+- To run setup again on a stock camera: rename `.done` back.
+- The flag's content is also copied by stock into `/etc/config/hostapd.conf` on every hook run
+  (so the setup AP password ends up in CONFIG; harmless, only the AP path reads it).
 
 ### 3.6 The clean APP image
 
@@ -303,7 +386,7 @@ entry point, so the clean image replaces the whole stock init chain behind it wi
      so the hardware watchdog resets the board. A failed flash (3 tries) does not reboot: LED
      error blink, feeder alive, recover over UART.
    - `flash_tool` is in the image (`/usr/bin/flash_tool`, the proven `086bd8c1` binary).
-   Later the same folder can trigger the AP setup mode, once `setupd` exists.
+   The same folder could later trigger the AP setup mode on an installed camera (§3.8, proposed).
 
    **Hardware results (2026-10-30):**
    - `check_only` dry run on the live system: MD5 checked, image loop-mounted, all checks
@@ -340,35 +423,53 @@ Later: RTSP credentials from `/etc/config/ak_setup.conf` (issue #6).
 
 ### 3.7 Progress reporting
 
-1. **Setup page** (`/status`): step, percentage from `flash_tool`'s chunk counter, errors.
-   The phone stays connected throughout, because `hostapd_real` and `setupd` run from `/tmp`.
-2. **LED** patterns (state LED via sysfs `timer` trigger), as in the table above.
-3. **`/ak_setup/setup.log`** on the card, `sync`ed after every line, for reading on the PC
-   afterwards.
-4. Sound: not in v1. If added later, keep it to a short soft chime at low volume.
+1. **Setup page**: per step state, percentage (backup: bytes read; build: mksquashfs
+   `-percentage`; flash: flash_tool's erase ≈ first 10 %, write the rest), the step's last
+   message, errors, and the last 60 log lines. Polled every 1 s while busy. The phone stays
+   connected throughout: hostapd, udhcpd and setupd run from `/tmp`.
+2. **LED** patterns (§3.3).
+3. **`ak_setup/setup.log`** on the card, `[uptime] message`, fsync'd per line: the entry script,
+   setupd and every step. When the card is unmounted for the restart, the last lines go to
+   `/tmp/ak_setup/setup.log` instead (after the flag has been renamed and logged on the card).
+4. Sound: not in v1.
 
----
+### 3.8 Proposed: `ak_update/setup_mode` in our own SD hook
 
-## 4. Hardware tests needed before building on this (each needs the owner's OK)
+So that an installed camera (running the clean image) can be re-set-up from a phone, e.g.
+new WiFi or a lost password, with no UART or telnet: `main.sh` would check for
+`/mnt/ak_update/setup_mode` and `/mnt/ak_setup/` right after the WiFi driver loads, and then
+run the card's entry flow instead of `net_keepalive` and `ak_rtsp`. Differences from stock:
+nothing to stub; main.sh's feeder already holds `/dev/watchdog`, so the entry script must use it
+(`AKS_WDT_PID=/tmp/wdt_feeder.pid`) and not start its own; `/usr` is the clean image, whose
+per-unit files are the unit's own. Finish renames `setup_mode` to `.done`. This needs a
+`main.sh` change and a newly flashed image, so it is **not implemented yet**: proposed after T8b
+passes, as its own small change.
 
-| # | Test | Why |
+## 4. Hardware tests (each needs the owner's OK)
+
+| # | Test | Why / result |
 |---|---|---|
 | T1 ✅ | Our hostapd on hardware: SSID visible, phone joins, gets a DHCP lease from `udhcpd`. **Can't run in the foreground over WiFi telnet** (the old `test_hostapd.sh` way): turning `wlan0` into an AP drops the telnet session and the RTSP stream. Run it on UART, or as a detached, time-limited script that logs to the card and then restores STA mode by itself | **Passed 2026-10-30** (`t1_ap_test.sh`, 300 s): `AP-ENABLED` 7 s after start, a phone joined (WPA2 4-way handshake completed), got `172.14.10.10` from busybox udhcpd and stayed associated for the whole window. hostapd's "read entropy from /dev/random" caused no rejected handshake. Afterwards STA came back with the same IP on the first try, without a driver reload; RTSP 15.2 fps, no oops/div0. (`dumpleases` showed nothing because udhcpd only writes its lease file periodically; cosmetic.) |
-| T2 | Hook end-to-end with a trivial `/hostapd` that only logs to the card and starts `hostapd_real` | proves exec, timing, the 3-try loop, and the camera still booting |
-| T3 | Bind mount at `/tmp/sd` survives `service.sh`'s `umount -l /mnt` | card access after the hook |
-| T4 | `killall -12 watchdog` + killing the main app: no reset for 5 min | safe to stop before flashing |
-| T5 | `reboot -f` from setup mode reboots reliably | "software reboot is unreliable" note; otherwise the page asks for a replug |
 | T6 ✅ | Clean image boots: build it on the PC from this unit's dump, flash over telnet like today, check watchdog feeding, WiFi, RTSP, telnet/FTP toggles, our SD hook | **Passed 2026-10-30**: `ak_rtsp_clean_20261030_005722` (MD5 `f47d1a6d…`) flashed with `install_with_flash_tool.sh`. Boot clean on UART; only our processes run (no vendor watchdog/msgserver/cmdserver/anyka_ipc); WiFi up, telnet root/admin, ftpd running; RTSP 15.2 fps / ~1.48 Mbps; 0 div0, no oops; owner confirmed video and two-way audio on the Synology/go2rtc setup. Multi-minute watchdog stability: see §6. |
-| T7 | `mksquashfs` on the camera: build from the running `/usr` + payload, loop-mount, compare with the PC-built image of T6 (no flashing) | proves the on-camera build |
-| T8 | Full flow from stock (after `restore.sh`), with `anyka_ipc` present | the real first-install case; stock's main app behaviour in AP mode is unknown |
+| T7 ✅ | **setupd dry run on the clean image** (`t7_setupd_dry_run.sh`, detached, 600 s): AP `LSC-Setup-test`, setupd with `AKS_DRYRUN=1`, card mounted **read-only**, settings to `/tmp`. The phone joins, the page opens (captive portal or `http://172.14.10.1/`), Install runs detect → backup (checks the card's existing backup) → unit → **build on the camera** → verify → (flash, settings target, flag, reboot skipped). After the AP window: STA back by itself, and the built image is compared file for file with the running APP. | **Passed 2026-10-30** (600 s, ak_rtsp kept running): the owner's phone joined, got 172.14.10.10, entered the settings and the page showed all 7 steps green. detect: supported (kernel, gc20c3, 8 partitions); backup: the card's backup matches this camera (would add MD5SUMS); unit: 214 entries, 7,920 KB staged; build on the camera **32 s** (squashfs 2,969,600 B, same as the PC run); verify 4 s (loop mount, module check, round trip); settings written to the test folder (hex SSID). Afterwards STA came back by itself on the first try, ak_rtsp PID unchanged, 0 oops/div0, and **the on-camera image equals the running APP file for file (214 entries)**, MD5 `24e8eaf2…` (differs from edd036d2 only by timestamps). **RAM: lowest MemAvailable 4.3 MB** during the build (stage ~8 MB + image in tmpfs, plus mksquashfs, with ak_rtsp running); in real setup mode neither ak_rtsp nor anyka_ipc runs, so there is more headroom, but this is the tightest point. Logs: `private/setup_mode_t7_20261030/`. |
+| T8a | **Restore stock through our SD hook**: `original_firmware/mtdblock7.bin` → `ak_update/app.squashfs` + `.md5` (the dump's MD5), power cycle | The restore path (untested so far), and the start state for T8b. Writes the card and flashes APP. |
+| T8b | **The real thing from stock**: card from `make_card.sh` (own AP password), power cycle. The hook runs, stubs, feeder, AP, page; Install with real settings | Covers the old T2 (hook exec, timing, 3-try loop), T3 (bind mount survives `umount -l /mnt`), T4 (replaced: the vendor watchdog never starts) and T5 (`reboot -f` from setup mode, watchdog fallback). Expected: existing backup kept + MD5SUMS added, image = edd036d2's files, `/dev/mtd7` verified, flag `.done`, the clean image boots with the new settings. **The root password changes** (≥ 6 chars, so not `admin`): update `private/tools/tn.py`/`ftp.py` afterwards. |
+
+Watchdog single-open can also be confirmed directly on the clean image (optional, harmless):
+`exec 4>/dev/watchdog` from telnet while main.sh's feeder holds it should fail with
+"Device or resource busy".
 
 ## 5. Open questions
 
-1. Settings for v1: WiFi + root password + telnet/FTP toggles enough, or also RTSP auth,
-   hostname, static IP?
-2. Should setup mode stop the stock main app right away (proposed), or only right before flashing?
+1. ~~Settings for v1~~ WiFi + root password + telnet/FTP (implemented). RTSP auth (issue #6),
+   hostname, static IP: later.
+2. ~~Stop the stock main app right away or before flashing?~~ It never starts (§3.2 stubs).
 3. ~~Rebuild hostapd reproducibly in the repo~~ Done (§1.4).
-4. Captive-portal DNS in `setupd` (page opens by itself), or only the plain `http://172.14.10.1/`?
+4. ~~Captive-portal DNS?~~ Implemented (§3.3); in T7 the owner's phone joined, used the page and
+   stayed connected for the whole run. (Whether the page popped up by itself: not noted.) Fallback: drop the
+   `router`/`dns` options from `ak_setup/udhcpd.conf` (T1 setup, phones stayed joined) and
+   browse to `http://172.14.10.1/` by hand.
+5. `ak_update/setup_mode` for installed cameras (§3.8): after T8b?
 
 ---
 
@@ -402,3 +503,70 @@ Built by `tools/clean_app/build_clean_app.sh` from this unit's stock APP dump +
   root hash differs from the APP seed, so don't assume it for other units.
 - The `drop_caches` loop is gone. If memory fragmentation ever makes `ak_rtsp` restarts fail
   after long uptimes, that is the first thing to look at (`min_free_kbytes=2048` is kept).
+
+---
+
+## 7. Building and testing the setup card (2026-10-30)
+
+### 7.1 Tools (WSL)
+
+```sh
+bash tools/setup_mode/build_hostapd.sh        # hostapd 2.11 + hostapd_cli (also downloads zig 0.16.0)
+bash tools/setup_mode/build_setup_tools.sh    # mksquashfs (squashfs-tools 4.6.1 + zlib 1.3.1) + setupd
+```
+
+All pinned by SHA-256, static, `arm-linux-musleabi -mcpu=arm926ej_s`, with the ARMv5 `__sync_*`
+stubs from `arm_atomics_kuser.c`. mksquashfs is gzip-only, no xattrs, `SQUASHFS_LOWMEM` 64 → 16
+(§3.4). Two builds gave identical binaries (mksquashfs 674,792 B `71b36c94…`).
+
+### 7.2 The card
+
+```sh
+FLASH_TOOL=private/tools/flash_tool_086bd8c1 bash tools/setup_mode/make_card.sh AK_RTSP OUT_DIR
+```
+
+Lays out §3.1, writes both MD5SUMS, and checks: shell syntax (sh and busybox sh), LF only,
+`#!/bin/sh`, flag file < 1 KB, **no `.bin` in the root**, every binary a static 32-bit ARM
+ELF. Copy `OUT_DIR`'s contents to the card root and set `wpa_passphrase=` in `_ht_ap_mode.conf`.
+With ak_rtsp `f493fd8c` and flash_tool `086bd8c1`, the payload is byte-identical to the four
+non-stock files of edd036d2 (the image on this camera now).
+
+`tools/clean_app/assemble_app.sh` is the one file list for both builds (POSIX sh, no `tr` or
+`find -lname`, which the camera lacks); `build_clean_app.sh` now calls it. Checked: from the
+stock dump it rebuilds edd036d2's tree exactly (214 entries: contents, modes, link targets;
+under dash and busybox ash), the same from edd036d2's own tree (what the camera's `/usr` is now),
+and a full `build_clean_app.sh` run gives the same per-file MD5 list as edd036d2's manifest.
+
+### 7.3 Emulated end-to-end test (`test_setupd_local.sh`)
+
+`wsl -u root bash tools/setup_mode/test_setupd_local.sh CARD_DIR` runs the real ARM setupd and
+mksquashfs under qemu-arm `-cpu arm926` (ARMv6+ instructions would trap) and `setup.sh` under
+busybox ash, against this unit's stock dump as the "camera" (mtdblock files as MTD, its APP as
+`/usr`, its CONFIG shadow). flash_tool and reboot are fakes. **47/47 pass (2026-10-30):**
+
+- detect: untested kernel → backup only with the reason; install refused; `allow_untested`
+  works; missing WiFi driver → backup only. Bad form input rejected (password mismatch, short PSK).
+- page served; captive `302` for a foreign Host; DNS A → our IP, AAAA → empty NOERROR.
+- full install: backup = the dump, `MD5SUMS` verifies; progress percentages for backup, build,
+  verify and flash; image 5,242,880 B, gzip/128 K, **contents identical to edd036d2** (modes
+  differ only in g+w: stock has 775/664, the PC build's non-root unsquashfs applied umask 022;
+  harmless, all root-owned); mtd7 = the built image; hex SSID + quoted PSK with `"`, `#`, `\`;
+  root hash verifies, other shadow lines kept; `telnet=1 ftp=0`; flag renamed; no password
+  in any log.
+- failing flash → stops with APP dirty, settings not written, restart refused; Restore → mtd7 =
+  stock, flag kept. Failing flash → Retry resumes at the flash step and finishes.
+- an old backup without MD5SUMS (like this card's) is kept and gets MD5SUMS; another unit's
+  backup (one changed byte in KERNEL) is moved to `.old1` and a fresh one written.
+- `setupd pad`, and the stub exits 0 when run as `/usr/bin/watchdog`.
+
+Bugs the test found and fixed: the "nothing runs from /usr" preflight matched the literal
+`/usr` and SIGKILLed everything on the host (it now uses the APP mount path and never touches
+PID 1, itself or its parent); busybox ash runs its own `reboot` applet ahead of `PATH`, so tests
+override it by absolute path (`AKS_REBOOT`). Not covered here: the entry script (`/hostapd`),
+the watchdog feeder and the LED (they need the camera; T7/T8b).
+
+### 7.4 On-camera dry run
+
+`tools/setup_mode/t7_setupd_dry_run.sh` (T7 in §4). Upload `setupd hostapd_real mksquashfs
+setup.sh assemble_app.sh udhcpd.conf` and the script to `/tmp/ak_setup/` (RAM only), start it
+detached; results in `/tmp/ak_setup/t7.log` and `setup.log`.

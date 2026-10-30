@@ -5,3 +5,5 @@
 # Windows checkouts (CRLF breaks sh: "set: pipefail: invalid option name").
 *.sh text eol=lf
 tools/firmware_patch_templates/** text eol=lf
+# The setup card's entry script (/hostapd) has no .sh extension but is run by sh.
+tools/setup_mode/card/** text eol=lf

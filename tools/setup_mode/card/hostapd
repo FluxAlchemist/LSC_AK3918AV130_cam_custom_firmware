@@ -1,0 +1,155 @@
+#!/bin/sh
+# /hostapd on the setup card: the entry point of the SD-card setup mode
+# (docs/sd_card_ap_setup.md §3.2).
+#
+# Stock firmware runs it when the card has /_ht_ap_mode.conf: service.sh copies
+# that file to /etc/config/hostapd.conf and this one to /tmp/hostapd, and then
+# wifi_driver.sh (ap mode, inside ethernet.sh's 3-try loop) runs
+#     /tmp/hostapd /etc/config/hostapd.conf -B
+# after loading the WiFi driver, setting wlan0 to 172.14.10.1 and starting stock's
+# udhcpd. Boot waits for us, so this only does the quick parts and returns:
+#
+#  1. bind-mount the card on /tmp/sd (service.sh runs "umount -l /mnt" next)
+#  2. copy the tools to /tmp/ak_setup and check them against ak_setup/MD5SUMS
+#  3. bind-mount setupd (a stub under these names) over the vendor watchdog,
+#     cmdserver, msgserver and anyka_ipc, so stock's start_service starts none
+#     of them: nothing then holds /dev/watchdog, takes wlan0, or runs from /usr
+#  4. start our own watchdog feeder (/dev/watchdog allows one open; nowayout)
+#  5. start hostapd_real + our udhcpd with the AP settings from _ht_ap_mode.conf
+#  6. start setupd (the setup page) and return
+#
+# Must stay LF, with the #!/bin/sh line: wifi_driver.sh executes it directly.
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+D=/tmp/ak_setup
+SD=/tmp/sd
+CARD=/mnt
+CONF=${1:-/etc/config/hostapd.conf}
+IP=172.14.10.1
+LED=/sys/class/leds/state_led
+DEFAULT_PSK=CHANGE-THIS-PASSWORD
+TOOLS="setupd hostapd_real mksquashfs setup.sh assemble_app.sh udhcpd.conf"
+
+log()
+{
+    echo "ak_setup: $*"
+    if [ -d $SD/ak_setup ]; then
+        read up idle < /proc/uptime
+        echo "[$up] hostapd: $*" >> $SD/ak_setup/setup.log
+        sync
+    fi
+}
+
+led_error() { [ -d $LED ] && { echo 1 > $LED/brightness; echo timer > $LED/trigger; echo 1000 > $LED/delay_off; echo 150 > $LED/delay_on; }; }
+
+start_ap()
+{
+    killall udhcpd 2>/dev/null           # stock's (its pool includes our own .1)
+    ifconfig wlan0 $IP netmask 255.255.255.0 up
+    $D/hostapd_real -B -P $D/hostapd.pid $D/hostapd.conf > $D/hostapd.out 2>&1
+    touch $D/udhcpd.leases
+    udhcpd -S $D/udhcpd.conf
+}
+
+# No wlan0: the driver didn't come up; ethernet.sh retries the driver and calls us again.
+ifconfig wlan0 > /dev/null 2>&1 || { echo "ak_setup: no wlan0, waiting for the next try"; exit 0; }
+
+# Called again (ethernet.sh retry, killall hostapd): only make sure the AP is up.
+if ! mkdir $D 2>/dev/null; then
+    if [ -f $D/ready ] && ! kill -0 "$(cat $D/hostapd.pid 2>/dev/null)" 2>/dev/null; then
+        log "called again, restarting the AP"
+        start_ap
+    fi
+    exit 0
+fi
+
+# --- 1. keep the card ---
+mkdir -p $SD
+if ! mount -o bind $CARD $SD; then
+    echo "ak_setup: cannot bind-mount $CARD on $SD"; led_error; exit 0
+fi
+log "setup mode starting: $(uname -v)"
+
+# --- 2. tools to RAM, checked ---
+mkdir -p $D/bin
+for f in $TOOLS; do
+    cp $SD/ak_setup/$f $D/ || { log "ERROR: cannot copy ak_setup/$f"; led_error; exit 0; }
+done
+chmod 0755 $D/setupd $D/hostapd_real $D/mksquashfs
+for a in md5sum cut cmp head tail awk find readlink wc diff sort df du basename setsid; do
+    ln -sf /bin/busybox $D/bin/$a
+done
+PATH=$D/bin:$PATH
+BAD=""
+while read h f; do
+    case " $TOOLS " in *" $f "*) ;; *) continue ;; esac
+    [ "$(md5sum $D/$f | cut -d' ' -f1)" = "$h" ] || BAD="$BAD $f"
+done < $SD/ak_setup/MD5SUMS
+for f in $TOOLS; do grep -q "  $f\$" $SD/ak_setup/MD5SUMS || BAD="$BAD $f(not in MD5SUMS)"; done
+if [ -n "$BAD" ]; then log "ERROR: damaged files on the card:$BAD"; led_error; exit 0; fi
+
+# --- AP settings next: a bad flag file must leave the stock boot untouched ---
+CR=$(printf '\r')
+get() { sed -n "s/^$1=//p" "$CONF" | sed "s/$CR\$//" | tail -n 1; }
+SSID=$(get ssid)
+PSK=$(get wpa_passphrase)
+CH=$(get channel)
+case $CH in [1-9]|1[0-3]) ;; *) CH=6 ;; esac
+if [ ${#SSID} -lt 1 ] || [ ${#SSID} -gt 32 ]; then
+    log "ERROR: ssid= in _ht_ap_mode.conf must be 1-32 characters"; led_error; exit 0
+fi
+if [ ${#PSK} -lt 8 ] || [ ${#PSK} -gt 63 ] || [ "$PSK" = $DEFAULT_PSK ]; then
+    log "ERROR: set your own wpa_passphrase= (8-63 characters) in _ht_ap_mode.conf"; led_error; exit 0
+fi
+
+# --- 3. stub the vendor daemons (start_service runs after we return) ---
+STUB=""
+WDT_STUB=no
+for b in watchdog cmdserver msgserver anyka_ipc; do
+    [ -e /usr/bin/$b ] || continue
+    if mount -o bind $D/setupd /usr/bin/$b; then
+        STUB="$STUB $b"
+        [ $b = watchdog ] && WDT_STUB=ok
+    else
+        STUB="$STUB $b(FAILED)"
+    fi
+done
+log "vendor daemons stubbed:$STUB"
+
+# --- 4. hardware watchdog feeder (never writes 'V') ---
+# Vendor watchdog stubbed: nobody else will open /dev/watchdog, start feeding now.
+# Not stubbed: the vendor daemon will open it (single open), so --takeover waits
+# for it, kills it and reopens within milliseconds.
+if [ $WDT_STUB = ok ]; then
+    setsid $D/setupd wdt -p $D/wdt.pid < /dev/null > $D/wdt.log 2>&1 &
+else
+    setsid $D/setupd wdt --takeover -p $D/wdt.pid < /dev/null > $D/wdt.log 2>&1 &
+fi
+
+# --- 5. the access point ---
+cat > $D/hostapd.conf <<EOF
+interface=wlan0
+driver=nl80211
+ctrl_interface=$D/hostapd_ctrl
+ssid=$SSID
+hw_mode=g
+channel=$CH
+ieee80211n=1
+wmm_enabled=1
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=$PSK
+EOF
+chmod 0600 $D/hostapd.conf
+start_ap
+sleep 1
+if kill -0 "$(cat $D/hostapd.pid 2>/dev/null)" 2>/dev/null; then log "AP \"$SSID\" on channel $CH"
+else log "ERROR: hostapd did not start: $(tail -n 3 $D/hostapd.out)"; fi
+
+# --- 6. the setup page ---
+setsid $D/setupd serve < /dev/null > $D/setupd.out 2>&1 &
+touch $D/ready
+if kill -0 "$(cat $D/wdt.pid 2>/dev/null)" 2>/dev/null; then log "watchdog feeder running ($(cat $D/wdt.log))"
+else log "WARNING: watchdog feeder not running: $(cat $D/wdt.log)"; fi
+log "setup page on http://$IP/"
+exit 0

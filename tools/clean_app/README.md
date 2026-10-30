@@ -8,6 +8,8 @@ design: [docs/sd_card_ap_setup.md](../../docs/sd_card_ap_setup.md) §3.6 and §6
 |---|---|
 | `main.sh` | Becomes `/usr/sbin/main.sh`, the only thing ROOTFS runs. It feeds `/dev/watchdog` first, then loads the drivers, starts WiFi (wpa_supplicant + udhcpc), telnet/FTP, and runs `ak_rtsp` in a restart loop. |
 | `build_clean_app.sh` | Builds the image under WSL from a stock APP dump + an `ak_rtsp` binary. It runs static checks, round-trips the image, compares every stock-derived file with the dump, pads to 5,242,880 bytes and writes a manifest. |
+| `assemble_app.sh` | The image's file list (what is kept from the stock APP + our payload). POSIX sh; used by `build_clean_app.sh` on the PC and by the SD-card setup mode on the camera (`tools/setup_mode/`), so both build the same tree. |
+| `sd_update.sh` | SD-card update/recovery hook (`/ak_update/` on the card), run by `main.sh` at boot. |
 
 ```sh
 # WSL, from the repo root (defaults: private/vendor_dump/mtdblock7.bin, the ak_rtsp from the

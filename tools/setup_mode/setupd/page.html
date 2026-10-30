@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camera Setup</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--fg:#1c1f24;--mut:#626b77;--line:#dde1e6;--acc:#1f6feb;--acc-fg:#fff;
+--ok:#1a7f37;--bad:#c62828;--warn:#9a6700;--warn-bg:#fff4d6;--bad-bg:#fde8e8;--bar:#e7eaee}
+@media (prefers-color-scheme:dark){:root{--bg:#111418;--card:#1b1f25;--fg:#e6e8eb;--mut:#9aa3ad;--line:#2c323a;
+--acc:#4c8dff;--acc-fg:#fff;--ok:#3fb950;--bad:#ff6b6b;--warn:#e3b341;--warn-bg:#2d2610;--bad-bg:#3a1717;--bar:#2c323a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:560px;margin:0 auto;padding:16px}
+h1{font-size:22px;margin:4px 0 2px}
+h2{font-size:17px;margin:0 0 12px}
+.sub{color:var(--mut);font-size:14px;margin:0 0 14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:0 0 14px}
+label{display:block;font-size:14px;font-weight:600;margin:12px 0 4px}
+label:first-of-type{margin-top:0}
+input[type=text],input[type=password]{width:100%;font:inherit;padding:10px 12px;border:1px solid var(--line);
+border-radius:8px;background:var(--bg);color:var(--fg)}
+input:focus{outline:2px solid var(--acc);outline-offset:1px}
+.hint{color:var(--mut);font-size:13px;margin:4px 0 0}
+.check{display:flex;align-items:center;gap:10px;font-weight:400;margin:10px 0 0}
+.check input{width:20px;height:20px;margin:0}
+.row{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
+button{font:inherit;font-weight:600;border-radius:8px;padding:11px 16px;border:1px solid var(--line);
+background:var(--card);color:var(--fg);cursor:pointer;flex:1 1 auto}
+button.pri{background:var(--acc);border-color:var(--acc);color:var(--acc-fg)}
+button.danger{color:var(--bad);border-color:var(--bad)}
+button:disabled{opacity:.5;cursor:default}
+.msg{border-radius:8px;padding:10px 12px;font-size:14px;margin:0 0 14px}
+.msg.warn{background:var(--warn-bg);color:var(--warn)}
+.msg.bad{background:var(--bad-bg);color:var(--bad)}
+.msg.ok{background:var(--bar);color:var(--ok)}
+dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:0;font-size:14px}
+dt{color:var(--mut)}dd{margin:0;word-break:break-word}
+ol{list-style:none;margin:0;padding:0}
+li{padding:9px 0;border-top:1px solid var(--line)}
+li:first-child{border-top:0}
+.st{display:flex;gap:10px;align-items:baseline}
+.ic{width:20px;flex:none;text-align:center;font-weight:700}
+.pending .ic{color:var(--mut)}.running .ic{color:var(--acc)}.ok .ic{color:var(--ok)}.fail .ic{color:var(--bad)}
+.skip{color:var(--mut)}
+.t{flex:1}
+.pc{color:var(--mut);font-size:14px;font-variant-numeric:tabular-nums}
+.sm{color:var(--mut);font-size:13px;margin:2px 0 0 30px;word-break:break-word}
+.bar{height:6px;background:var(--bar);border-radius:3px;margin:6px 0 0 30px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--acc);width:0;transition:width .4s}
+details summary{cursor:pointer;font-weight:600}
+pre{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all;
+margin:10px 0 0;max-height:320px;overflow:auto}
+.hide{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>Camera setup</h1>
+<p class="sub" id="sub">Checking the camera&hellip;</p>
+
+<div id="banners"></div>
+
+<section class="card hide" id="unit">
+<h2>This camera</h2>
+<dl id="unitdl"></dl>
+</section>
+
+<section class="card hide" id="form">
+<h2 id="formtitle">Settings</h2>
+<form id="f" autocomplete="off">
+<label for="ssid">Home WiFi name</label>
+<input type="text" id="ssid" name="ssid" maxlength="32" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+<label for="psk">Home WiFi password</label>
+<input type="password" id="psk" name="psk" maxlength="63" autocapitalize="off" autocorrect="off" spellcheck="false">
+<p class="hint">8&ndash;63 characters. Leave empty for an open network.</p>
+<label class="check"><input type="checkbox" id="showpw"> Show passwords</label>
+<label for="rootpw">New camera password (user <b>root</b>)</label>
+<input type="password" id="rootpw" name="rootpw" maxlength="64" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+<label for="rootpw2">Camera password again</label>
+<input type="password" id="rootpw2" name="rootpw2" maxlength="64" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+<p class="hint">At least 6 characters. Used for Telnet and FTP.</p>
+<label class="check"><input type="checkbox" name="telnet" value="1" checked> Enable Telnet (port 23)</label>
+<label class="check"><input type="checkbox" name="ftp" value="1" checked> Enable FTP (port 21)</label>
+<p class="hint" id="mgmtwarn"></p>
+<div class="row">
+<button type="submit" class="pri" id="bi">Install</button>
+</div>
+<p class="hint">Takes about 3 minutes. Keep the camera powered and stay on this page.
+It first backs up the camera's flash to the SD card.</p>
+</form>
+<div class="row"><button id="bb" type="button">Back up only (install nothing)</button></div>
+</section>
+
+<section class="card hide" id="prog">
+<h2 id="progtitle">Progress</h2>
+<ol id="steps"></ol>
+<div class="row hide" id="acts">
+<button class="pri hide" id="br" type="button">Retry</button>
+<button class="danger hide" id="bs" type="button">Restore stock firmware</button>
+<button class="hide" id="bx" type="button">Restart camera</button>
+</div>
+</section>
+
+<section class="card">
+<details id="logd"><summary>Log</summary><pre id="log"></pre></details>
+</section>
+</main>
+<script>
+"use strict";
+var $=function(id){return document.getElementById(id)};
+var S=null,lost=0,posting=false,formShown=null;
+var ICON={pending:"○",running:"◔",ok:"✓",fail:"✕",skip:"–"};
+
+function esc(s){return String(s).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
+
+function banner(cls,html){return '<div class="msg '+cls+'">'+html+'</div>'}
+
+function render(){
+  var s=S,i=s.info||{},b="";
+  var sub={detecting:"Checking the camera…",idle:"Ready. Fill in the settings below.",
+    running:"Working — keep the camera powered and stay on this page.",failed:"Something went wrong.",
+    done:s.mode==="backup"?"Backup finished.":"Finished.",rebooting:"Restarting the camera…",
+    restoring:"Restoring the stock firmware…",restored:"Stock firmware restored."}[s.phase]||s.phase;
+  $("sub").textContent=sub;
+  if(s.dryrun)b+=banner("warn","<b>Dry run:</b> nothing is flashed, renamed or rebooted.");
+  if(i.supported==="0"&&s.phase!=="detecting")
+    b+=banner("warn","<b>Backup only.</b> This camera did not pass the checks for installing: "+esc(i.reason||"unknown")+
+      ". You can still save a copy of its flash to the card.");
+  if(s.app_dirty)b+=banner("bad","<b>The firmware partition is only partly written.</b> Do not unplug the camera. "+
+      "Retry, or restore the stock firmware.");
+  if(s.error)b+=banner("bad",esc(s.error));
+  if(s.phase==="rebooting")b+=banner("ok",s.mode==="backup"||!s.settings.set?"The camera restarts now.":
+      "The camera restarts and joins <b>"+esc(s.settings.ssid)+"</b>. This page stops working: reconnect your "+
+      "phone to your home WiFi and find the camera's address in your router (about 1 minute). "+
+      "If it isn't back after 2 minutes, unplug it and plug it in again.");
+  if(s.phase==="restored")b+=banner("ok","Stock firmware is back. The setup card is still in: remove it before "+
+      "restarting, or setup starts again.");
+  if(s.phase==="done"&&s.mode==="backup")b+=banner("ok","The backup is in <b>original_firmware/</b> on the card.");
+  $("banners").innerHTML=b;
+
+  var u=[["Status",i.supported==="1"?"Supported"+(i.tested==="1"?"":" (untested kernel, allowed by allow_untested)"):(i.supported==="0"?"Not supported":"…")],
+    ["Kernel",i.kernel],["Sensor",i.sensor],["Flash",i.mtd],["Backup on card",i.backup],["Free memory",i.mem_free]];
+  $("unitdl").innerHTML=u.filter(function(x){return x[1]}).map(function(x){return "<dt>"+esc(x[0])+"</dt><dd>"+esc(x[1])+"</dd>"}).join("");
+  $("unit").classList.toggle("hide",s.phase==="detecting");
+
+  var show=s.can.install||s.can.backup;
+  $("form").classList.toggle("hide",!show);
+  $("f").classList.toggle("hide",!s.can.install);
+  $("bb").parentNode.classList.toggle("hide",!s.can.backup);
+  $("formtitle").textContent=s.phase==="failed"?"Change settings and start over":"Settings";
+  if(show&&formShown!==true&&s.settings.set){$("ssid").value=s.settings.ssid}
+  formShown=show;
+
+  var started=s.steps.some(function(x){return x.state!=="pending"})||s.phase==="restoring"||s.phase==="restored";
+  $("prog").classList.toggle("hide",!started);
+  $("progtitle").textContent=s.phase==="restoring"||s.phase==="restored"?"Progress (restore below)":"Progress";
+  $("steps").innerHTML=s.steps.map(function(x){
+    var h='<li class="'+x.state+'"><div class="st"><span class="ic">'+ICON[x.state]+'</span><span class="t">'+esc(x.title)+
+      '</span>'+(x.state==="running"?'<span class="pc">'+x.pct+'%</span>':"")+'</div>';
+    if(x.msg&&(x.state==="running"||x.state==="fail"))h+='<div class="sm">'+esc(x.msg)+'</div>';
+    if(x.state==="running")h+='<div class="bar"><i style="width:'+x.pct+'%"></i></div>';
+    return h+"</li>"}).join("");
+  $("br").classList.toggle("hide",!s.can.retry);
+  $("bs").classList.toggle("hide",!(s.can.restore&&(s.phase==="failed"||s.app_dirty)));
+  $("bx").classList.toggle("hide",!(s.can.reboot&&(s.phase==="failed"||s.phase==="restored"||s.phase==="done")));
+  $("acts").classList.toggle("hide",!(s.can.retry||s.can.restore||s.can.reboot));
+  if(s.phase==="failed")$("logd").open=true;
+  var lg=$("log"),atEnd=lg.scrollTop+lg.clientHeight>=lg.scrollHeight-8;
+  lg.textContent=(s.log||[]).join("\n");
+  if(atEnd)lg.scrollTop=lg.scrollHeight;
+  var t=document.querySelector('[name=telnet]').checked,f=document.querySelector('[name=ftp]').checked;
+  $("mgmtwarn").textContent=t||f?"":"With both off, the only way in is the SD-card update folder.";
+}
+
+function poll(){
+  var x=new XMLHttpRequest();
+  x.open("GET","/api/status",true);x.timeout=4000;
+  x.onload=function(){try{S=JSON.parse(x.responseText);lost=0;render()}catch(e){}next()};
+  x.onerror=x.ontimeout=function(){lost++;
+    if(S&&S.phase==="rebooting")$("sub").textContent="The camera is restarting. You can close this page.";
+    else if(lost>2)$("sub").textContent="No answer from the camera… (still joined to its WiFi?)";
+    next()};
+  x.send();
+}
+function next(){setTimeout(poll,S&&S.busy?1000:2000)}
+
+function post(a,body,cb){
+  if(posting)return;posting=true;
+  var x=new XMLHttpRequest();
+  x.open("POST","/api/"+a,true);
+  x.setRequestHeader("Content-Type","application/x-www-form-urlencoded");
+  x.onload=function(){posting=false;var r={};try{r=JSON.parse(x.responseText)}catch(e){}
+    if(!r.ok)alert(r.error||"Failed");else if(cb)cb()};
+  x.onerror=function(){posting=false;alert("No answer from the camera")};
+  x.send(body||"");
+}
+
+function enc(form){
+  var p=[];
+  Array.prototype.forEach.call(form.elements,function(e){
+    if(!e.name||(e.type==="checkbox"&&!e.checked))return;
+    p.push(encodeURIComponent(e.name)+"="+encodeURIComponent(e.value))});
+  return p.join("&");
+}
+
+$("f").addEventListener("submit",function(ev){
+  ev.preventDefault();
+  if($("rootpw").value!==$("rootpw2").value){alert("The two camera passwords differ.");return}
+  var ps=$("psk").value;
+  if(ps&&(ps.length<8||ps.length>63)){alert("The WiFi password must be 8 to 63 characters.");return}
+  if(!confirm("Install now? The camera backs up its flash, writes the new firmware and restarts on \""+$("ssid").value+"\"."))return;
+  post("install",enc($("f")),function(){$("rootpw").value=$("rootpw2").value=$("psk").value=""});
+});
+$("showpw").addEventListener("change",function(){
+  var t=this.checked?"text":"password";["psk","rootpw","rootpw2"].forEach(function(id){$(id).type=t})});
+$("bb").onclick=function(){if(confirm("Save a copy of the camera's flash to the SD card, and change nothing else?"))post("backup")};
+$("br").onclick=function(){post("retry")};
+$("bs").onclick=function(){if(confirm("Write the stock firmware from the card's backup back to the camera?"))post("restore")};
+$("bx").onclick=function(){if(confirm("Restart the camera now?"))post("reboot")};
+document.querySelectorAll('[name=telnet],[name=ftp]').forEach(function(e){e.onchange=function(){S&&render()}});
+poll();
+</script>
+</body>
+</html>

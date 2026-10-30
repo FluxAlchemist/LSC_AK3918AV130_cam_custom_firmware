@@ -52,38 +52,15 @@ PTZ=$(awk -F'=' '/ptz_support = / {print $2}' $HW_INI | tr -d ' \r')
 NET=$(awk -F'=' '/net_mode = / {print $2}' $HW_INI | tr -d ' \r')
 echo "hw ini: ptz_support=$PTZ net_mode=$NET"
 
-# --- assemble ---
-mkdir -p new/bin new/sbin new/local new/modules new/share/udhcpc
-# busybox applet links (all of them; they cost nothing)
-for d in bin sbin; do
-    find stock/$d -maxdepth 1 -type l -lname '../../bin/busybox' -exec cp -a {} new/$d/ \;
-done
-# stock binaries main.sh / recovery use (all dynamic against ROOTFS uClibc)
-for f in wpa_supplicant wpa_cli iwconfig iwlist iwpriv; do cp -a stock/bin/$f new/bin/; done
-# per-unit + helpers
-cp -a stock/sbin/sensor_driver.sh stock/sbin/tf_mount.sh stock/sbin/tf_umount.sh new/sbin/
-cp -a stock/local/_ht_hw_settings.ini new/local/
-cp -a stock/local/isp_*.conf new/local/
-cp -a stock/share/udhcpc/default.script new/share/udhcpc/
-for ko in stock/modules/*.ko; do
-    n=$(basename "$ko")
-    case $n in
-        ak_npu.ko|ak_tsensor.ko) continue ;;            # never loaded by our main.sh
-        ak_motor.ko) [ "$PTZ" = 1 ] || continue ;;
-        ak_eth.ko)   [ "${NET:-0}" -gt 0 ] || continue ;;
-    esac
-    cp -a "$ko" new/modules/
-done
-# ours
-tr -d '\r' < "$HERE/main.sh" > new/sbin/main.sh
-chmod 0755 new/sbin/main.sh
-cp "$AKRTSP" new/bin/ak_rtsp
-chmod 0755 new/bin/ak_rtsp
-tr -d '\r' < "$HERE/sd_update.sh" > new/sbin/sd_update.sh
-chmod 0755 new/sbin/sd_update.sh
-cp "$FLASH_TOOL" new/bin/flash_tool
-chmod 0755 new/bin/flash_tool
+# --- assemble (same file list as the on-camera build: assemble_app.sh) ---
+mkdir -p payload/bin payload/sbin
+tr -d '\r' < "$HERE/main.sh" > payload/sbin/main.sh
+tr -d '\r' < "$HERE/sd_update.sh" > payload/sbin/sd_update.sh
+cp "$AKRTSP" payload/bin/ak_rtsp
+cp "$FLASH_TOOL" payload/bin/flash_tool
 echo "flash_tool: $FLASH_TOOL $(md5sum < "$FLASH_TOOL" | cut -d' ' -f1)"
+tr -d '\r' < "$HERE/assemble_app.sh" > assemble_app.sh
+sh assemble_app.sh stock payload new
 
 # --- static checks before packing ---
 echo "=== checks"

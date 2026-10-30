@@ -1,0 +1,1098 @@
+/*
+ * setupd — phone setup server for the SD-card setup mode (docs/sd_card_ap_setup.md §3).
+ *
+ * One static binary (zig cc, arm-linux-musleabi, arm926ej-s), started from /tmp by the
+ * card's /hostapd entry script. Modes (argv[1], or the name it is run under):
+ *
+ *   setupd [serve]              HTTP on :80 (the setup page + JSON API) and a captive DNS
+ *                               on :53 that answers every A query with our own address.
+ *                               Runs the install steps one at a time as
+ *                               "sh $AKS_DIR/setup.sh <step>" and shows their progress.
+ *   setupd wdt [-p PIDFILE] [--takeover]
+ *                               Hardware watchdog feeder. Never writes 'V'.
+ *   setupd pad FILE SIZE        Append 0xFF bytes to FILE until it is SIZE bytes.
+ *   watchdog|cmdserver|msgserver|anyka_ipc
+ *                               Stub: exit 0. The entry script bind-mounts this binary over
+ *                               the vendor daemons in /usr/bin, so stock's start_service
+ *                               starts nothing (no vendor watchdog holding /dev/watchdog,
+ *                               no anyka_ipc taking wlan0 or RAM).
+ *
+ * /dev/watchdog (ak_top_wdt, disassembled 2026-10-30): single open (a second open gets
+ * EBUSY), nowayout=1 (closing never stops it, 'V' doesn't either), every open, write and
+ * WDIOC_KEEPALIVE feeds it, and the board resets ~7 s after the last feed.
+ *
+ * Settings (step "settings") are written here, not in the shell script, so passwords never
+ * pass through a shell, a command line or the environment: wpa_supplicant.conf (SSID as hex),
+ * shadow (MD5-crypt from busybox "mkpasswd -m md5 -P 0" over a pipe, checked with crypt()),
+ * ak_setup.conf (telnet=, ftp=).
+ *
+ * Environment (defaults are the real setup mode; the dev test overrides them):
+ *   AKS_DIR=/tmp/ak_setup   tools + setup.sh      AKS_SD=/tmp/sd       card root
+ *   AKS_ETC=/etc/config     settings target       AKS_LOG=$AKS_SD/ak_setup/setup.log
+ *   AKS_IP=172.14.10.1      AKS_HTTP_PORT=80      AKS_DNS_PORT=53
+ *   AKS_DRYRUN=1            no flash / flag rename / reboot (setup.sh), settings only
+ *                           to a non-/etc/config AKS_ETC
+ *   AKS_SWEEP=0             don't kill leftover processes running from /usr
+ *   AKS_USR=/usr            where the APP partition is mounted (sweep; setup.sh)
+ *   AKS_SH=/bin/sh          shell for setup.sh (tests: /bin/busybox = busybox ash)
+ *   AKS_LED=/sys/class/leds/state_led
+ */
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <crypt.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <arpa/inet.h>
+#include <time.h>
+#include <unistd.h>
+#include <linux/watchdog.h>
+
+#include "page.h"   /* generated from page.html: page_html[], page_html_len */
+
+static const char *AKS_DIR, *AKS_SD, *AKS_ETC, *AKS_IP, *AKS_LED, *AKS_USR;
+static char log_path[512];
+static int dryrun, sweep_on;
+
+/* ------------------------------------------------------------------ helpers */
+
+static double uptime(void)
+{
+    double up = 0;
+    FILE *f = fopen("/proc/uptime", "r");
+    if (f) { if (fscanf(f, "%lf", &up) != 1) up = 0; fclose(f); }
+    return up;
+}
+
+static const char *env(const char *k, const char *def)
+{
+    const char *v = getenv(k);
+    return v && *v ? v : def;
+}
+
+static void sleep_ms(int ms)
+{
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+}
+
+static int write_all(int fd, const void *p, size_t n)
+{
+    const char *c = p;
+    while (n) {
+        ssize_t w = write(fd, c, n);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        c += w; n -= w;
+    }
+    return 0;
+}
+
+struct buf { char *p; size_t n, cap; };
+
+static void buf_add(struct buf *b, const char *s, size_t n)
+{
+    if (b->n + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap : 4096;
+        while (cap < b->n + n + 1) cap *= 2;
+        char *p = realloc(b->p, cap);
+        if (!p) return;
+        b->p = p; b->cap = cap;
+    }
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+
+static void buf_printf(struct buf *b, const char *fmt, ...)
+{
+    char tmp[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    if (n > 0) buf_add(b, tmp, (size_t)n < sizeof tmp ? (size_t)n : sizeof tmp - 1);
+}
+
+static void buf_json_str(struct buf *b, const char *s)
+{
+    buf_add(b, "\"", 1);
+    for (; *s; s++) {
+        unsigned char c = *s;
+        char e[8];
+        if (c == '"' || c == '\\') { e[0] = '\\'; e[1] = c; buf_add(b, e, 2); }
+        else if (c < 0x20) { snprintf(e, sizeof e, "\\u%04x", c); buf_add(b, e, 6); }
+        else buf_add(b, (char *)&c, 1);
+    }
+    buf_add(b, "\"", 1);
+}
+
+/* ---------------------------------------------------------------- the log */
+/* Every line goes to the card (fsync'd, so it survives a power cut) and to a
+ * ring the page shows. Passwords are never logged. */
+
+#define LOG_LINES 60
+#define LOG_W 200
+static char ring[LOG_LINES][LOG_W];
+static int ring_n, ring_head;
+static int log_fd = -1;
+
+static void log_open(const char *path)
+{
+    if (log_fd >= 0) close(log_fd);
+    log_fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+    if (log_fd >= 0) snprintf(log_path, sizeof log_path, "%s", path);
+}
+
+static void logline(const char *fmt, ...)
+{
+    char msg[LOG_W - 16], line[LOG_W + 4];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    int n = snprintf(line, sizeof line, "[%.1f] %s\n", uptime(), msg);
+    if (n >= (int)sizeof line) n = sizeof line - 1;
+    fputs(line, stderr);
+    if (log_fd >= 0) { write_all(log_fd, line, n); fsync(log_fd); }
+    snprintf(ring[ring_head], LOG_W, "%s", msg);
+    ring_head = (ring_head + 1) % LOG_LINES;
+    if (ring_n < LOG_LINES) ring_n++;
+}
+
+/* -------------------------------------------------------------- the steps */
+
+enum { ST_PENDING, ST_RUNNING, ST_OK, ST_FAIL, ST_SKIP };
+static const char *st_name[] = { "pending", "running", "ok", "fail", "skip" };
+
+struct step { const char *id, *title; int state, pct; char msg[160]; };
+static struct step steps[] = {
+    { "backup",   "Back up the flash to the card" },
+    { "unit",     "Collect this camera's own drivers" },
+    { "build",    "Build the new firmware" },
+    { "verify",   "Check the new firmware" },
+    { "flash",    "Write the firmware" },
+    { "settings", "Save your settings" },
+    { "finish",   "Finish and restart" },
+};
+#define NSTEPS (int)(sizeof steps / sizeof steps[0])
+enum { STEP_BACKUP, STEP_UNIT, STEP_BUILD, STEP_VERIFY, STEP_FLASH, STEP_SETTINGS, STEP_FINISH };
+
+enum { PH_DETECTING, PH_IDLE, PH_RUNNING, PH_FAILED, PH_DONE, PH_REBOOTING, PH_RESTORING, PH_RESTORED };
+static const char *ph_name[] = { "detecting", "idle", "running", "failed", "done", "rebooting",
+                                 "restoring", "restored" };
+enum { MODE_INSTALL, MODE_BACKUP };
+
+static int phase = PH_DETECTING, mode = MODE_INSTALL, cur_step;
+static int app_dirty;               /* APP partition partly written: no reboot until fixed */
+static char error_msg[300];
+
+/* @info key=value from setup.sh (unit detection, backup state, ...) */
+#define NINFO 40
+static char info_k[NINFO][32], info_v[NINFO][160];
+static int ninfo;
+
+static void info_set(const char *k, const char *v)
+{
+    int i;
+    for (i = 0; i < ninfo; i++) if (!strcmp(info_k[i], k)) break;
+    if (i == ninfo) { if (ninfo == NINFO) return; ninfo++; }
+    snprintf(info_k[i], sizeof info_k[i], "%s", k);
+    snprintf(info_v[i], sizeof info_v[i], "%s", v);
+}
+
+static const char *info_get(const char *k)
+{
+    for (int i = 0; i < ninfo; i++) if (!strcmp(info_k[i], k)) return info_v[i];
+    return "";
+}
+
+/* settings from the form, kept in RAM only */
+static struct { int set; char ssid[33]; int ssid_len; char psk[64]; char rootpw[65];
+                int telnet, ftp; } cfg;
+
+/* --------------------------------------------------------------------- LED */
+
+static void led_write(const char *f, const char *v)
+{
+    char p[256];
+    snprintf(p, sizeof p, "%s/%s", AKS_LED, f);
+    int fd = open(p, O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) { write_all(fd, v, strlen(v)); close(fd); }
+}
+
+static void led(int off_ms, int on_ms)      /* off_ms 0 = solid on */
+{
+    static int last_off = -1, last_on = -1;
+    char v[16];
+    if (off_ms == last_off && on_ms == last_on) return;
+    last_off = off_ms; last_on = on_ms;
+    led_write("brightness", "1");
+    if (!off_ms) { led_write("trigger", "none"); led_write("brightness", "1"); return; }
+    led_write("trigger", "timer");
+    snprintf(v, sizeof v, "%d", off_ms); led_write("delay_off", v);
+    snprintf(v, sizeof v, "%d", on_ms); led_write("delay_on", v);
+}
+
+static void led_update(void)
+{
+    switch (phase) {
+    case PH_RUNNING: case PH_RESTORING:
+        if (phase == PH_RESTORING || (cur_step == STEP_FLASH && steps[STEP_FLASH].state == ST_RUNNING))
+            led(100, 100);
+        else
+            led(200, 200);
+        break;
+    case PH_FAILED: led(1000, 150); break;
+    case PH_DONE: case PH_REBOOTING: case PH_RESTORED: led(0, 0); break;
+    default: led(1000, 1000);       /* waiting for the phone */
+    }
+}
+
+/* ------------------------------------------------------------ the step job */
+/* One child at a time: sh setup.sh <arg>, stdout+stderr into a pipe. Lines
+ * starting with '@' are commands for us; everything else is logged. Progress
+ * output (\r-separated) is parsed for percentages and not logged. */
+
+enum { PROG_NONE, PROG_MKSQ, PROG_FLASH };
+enum { JOB_STEP, JOB_DETECT, JOB_RESTORE, JOB_REBOOT };
+static struct { pid_t pid; int fd; int kind; int status_done, status;
+                char line[1024]; int len; int prog; } job = { .pid = -1, .fd = -1 };
+
+static void job_handle_done(int rc);
+
+static int job_start(int kind, const char *arg)
+{
+    int p[2];
+    char script[512];
+    snprintf(script, sizeof script, "%s/setup.sh", AKS_DIR);
+    if (pipe2(p, O_CLOEXEC) < 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(p[0]); close(p[1]); return -1; }
+    if (pid == 0) {
+        int nul = open("/dev/null", O_RDONLY);
+        if (nul >= 0) dup2(nul, 0);
+        dup2(p[1], 1);
+        dup2(p[1], 2);
+        signal(SIGPIPE, SIG_DFL);
+        execl(env("AKS_SH", "/bin/sh"), "sh", script, arg, (char *)NULL);   /* AKS_SH=/bin/busybox works too */
+        _exit(127);
+    }
+    close(p[1]);
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    job.pid = pid; job.fd = p[0]; job.kind = kind; job.len = 0; job.prog = PROG_NONE;
+    job.status_done = 0;
+    return 0;
+}
+
+static struct step *job_step(void)
+{
+    return job.kind == JOB_STEP && cur_step < NSTEPS ? &steps[cur_step] : NULL;
+}
+
+static void set_pct(int pct)
+{
+    struct step *s = job_step();
+    if (s && pct >= 0 && pct <= 100) s->pct = pct;
+}
+
+static void job_segment(char *seg, int newline)
+{
+    struct step *s = job_step();
+    while (*seg == ' ') seg++;
+    if (!*seg) return;
+    if (newline && seg[0] == '@') {
+        char *arg = strchr(seg, ' ');
+        if (arg) *arg++ = 0; else arg = "";
+        if (!strcmp(seg, "@pct")) set_pct(atoi(arg));
+        else if (!strcmp(seg, "@msg")) { if (s) snprintf(s->msg, sizeof s->msg, "%s", arg); logline("%s", arg); }
+        else if (!strcmp(seg, "@error")) { snprintf(error_msg, sizeof error_msg, "%s", arg); logline("ERROR: %s", arg); }
+        else if (!strcmp(seg, "@dirty")) app_dirty = atoi(arg);
+        else if (!strcmp(seg, "@progress"))
+            job.prog = !strcmp(arg, "mksquashfs") ? PROG_MKSQ : !strcmp(arg, "flash") ? PROG_FLASH : PROG_NONE;
+        else if (!strcmp(seg, "@info")) {
+            char *eq = strchr(arg, '=');
+            if (eq) { *eq = 0; info_set(arg, eq + 1); }
+        }
+        return;
+    }
+    if (job.prog == PROG_MKSQ) {                    /* mksquashfs -percentage: bare numbers */
+        char *e;
+        long v = strtol(seg, &e, 10);
+        if (e != seg && *e == 0) { set_pct((int)v); return; }
+    } else if (job.prog == PROG_FLASH) {            /* flash_tool: "Erasing: [==>  ]  42% (..)" */
+        char *pc = strchr(seg, '%');
+        int erasing = !strncmp(seg, "Erasing:", 8), writing = !strncmp(seg, "Writing:", 8);
+        if (pc && (erasing || writing)) {
+            char *d = pc;
+            while (d > seg && isdigit((unsigned char)d[-1])) d--;
+            int v = atoi(d);
+            set_pct(erasing ? v / 10 : 10 + v * 90 / 100);   /* erase ~10% of the time */
+            if (s) snprintf(s->msg, sizeof s->msg, "%s %d%%", erasing ? "Erasing" : "Writing", v);
+            if (!newline) return;
+        }
+    }
+    if (newline) logline("%s", seg);
+}
+
+static void job_read(void)
+{
+    char tmp[512];
+    for (;;) {
+        ssize_t n = read(job.fd, tmp, sizeof tmp);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return;                          /* EAGAIN */
+        if (n == 0) {
+            if (job.len) { job.line[job.len] = 0; job_segment(job.line, 1); job.len = 0; }
+            close(job.fd); job.fd = -1;
+            return;
+        }
+        for (ssize_t i = 0; i < n; i++) {
+            char c = tmp[i];
+            if (c == '\n' || c == '\r' || job.len == (int)sizeof job.line - 1) {
+                job.line[job.len] = 0;
+                job_segment(job.line, c != '\r');
+                job.len = 0;
+                if (c == '\n' || c == '\r') continue;
+            }
+            job.line[job.len++] = c;
+        }
+    }
+}
+
+static void job_poll_exit(void)
+{
+    if (job.pid < 0) return;
+    if (!job.status_done) {
+        int st;
+        pid_t r = waitpid(job.pid, &st, WNOHANG);
+        if (r == job.pid) { job.status_done = 1; job.status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st); }
+    }
+    if (job.status_done && job.fd < 0) {           /* exited and all output read */
+        job.pid = -1;
+        job_handle_done(job.status);
+    }
+}
+
+/* ------------------------------------------------------- settings (in C) */
+
+static int write_atomic(const char *path, const char *data, size_t n, mode_t mode)
+{
+    char tmp[512], dir[512];
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (fd < 0) return -1;
+    if (write_all(fd, data, n) < 0 || fsync(fd) < 0) { close(fd); unlink(tmp); return -1; }
+    close(fd);
+    chmod(tmp, mode);
+    if (rename(tmp, path) < 0) { unlink(tmp); return -1; }
+    snprintf(dir, sizeof dir, "%s", path);
+    char *sl = strrchr(dir, '/');
+    if (sl) { *sl = 0; int d = open(*dir ? dir : "/", O_RDONLY | O_CLOEXEC); if (d >= 0) { fsync(d); close(d); } }
+    /* read back */
+    char *rb = malloc(n + 1);
+    int ok = 0;
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 && rb) {
+        size_t got = 0;
+        ssize_t r;
+        while (got <= n && (r = read(fd, rb + got, n + 1 - got)) > 0) got += r;
+        ok = got == n && !memcmp(rb, data, n);
+    }
+    if (fd >= 0) close(fd);
+    free(rb);
+    return ok ? 0 : -1;
+}
+
+/* MD5-crypt with busybox mkpasswd, password over a pipe (never argv/env). */
+static int make_hash(const char *pw, char *out, size_t outsz)
+{
+    int in[2], o[2];
+    if (pipe2(in, O_CLOEXEC) < 0) return -1;
+    if (pipe2(o, O_CLOEXEC) < 0) { close(in[0]); close(in[1]); return -1; }
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        dup2(in[0], 0); dup2(o[1], 1);
+        execl("/bin/busybox", "mkpasswd", "-m", "md5", "-P", "0", (char *)NULL);
+        _exit(127);
+    }
+    close(in[0]); close(o[1]);
+    write_all(in[1], pw, strlen(pw));
+    write_all(in[1], "\n", 1);
+    close(in[1]);
+    size_t got = 0;
+    ssize_t r;
+    while (got < outsz - 1 && (r = read(o[0], out + got, outsz - 1 - got)) != 0) {
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        got += r;
+    }
+    close(o[0]);
+    int st;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    out[got] = 0;
+    out[strcspn(out, "\r\n")] = 0;
+    if (!WIFEXITED(st) || WEXITSTATUS(st) || strncmp(out, "$1$", 3) || strchr(out, ':')) return -1;
+    const char *chk = crypt(pw, out);              /* independent check of the hash */
+    return chk && !strcmp(chk, out) ? 0 : -1;
+}
+
+static int do_settings(char *err, size_t errsz)
+{
+    char path[512];
+    struct buf b = { 0 };
+
+    if (dryrun && !strcmp(AKS_ETC, "/etc/config")) {
+        logline("dry run: would write wpa_supplicant.conf, shadow, ak_setup.conf to /etc/config");
+        return 0;
+    }
+    /* 1. wpa_supplicant.conf. SSID as hex: any bytes work, nothing to escape. The
+     * passphrase is quoted; wpa_supplicant takes everything up to the LAST '"' on
+     * the line, so '"', '\' and '#' inside it are fine (control chars are rejected
+     * by the form check). */
+    buf_printf(&b, "ctrl_interface=/var/run/wpa_supplicant\n# written by setupd\nnetwork={\n    ssid=");
+    for (int i = 0; i < cfg.ssid_len; i++) buf_printf(&b, "%02x", (unsigned char)cfg.ssid[i]);
+    buf_printf(&b, "\n    scan_ssid=1\n");
+    if (cfg.psk[0]) {
+        buf_printf(&b, "    key_mgmt=WPA-PSK\n    psk=\"");
+        buf_add(&b, cfg.psk, strlen(cfg.psk));
+        buf_printf(&b, "\"\n");
+    } else
+        buf_printf(&b, "    key_mgmt=NONE\n");
+    buf_printf(&b, "}\n");
+    snprintf(path, sizeof path, "%s/wpa_supplicant.conf", AKS_ETC);
+    int rc = write_atomic(path, b.p, b.n, 0600);
+    memset(b.p, 0, b.cap); free(b.p); b = (struct buf){ 0 };
+    if (rc) { snprintf(err, errsz, "could not write %s: %s", path, strerror(errno)); return -1; }
+    logline("wrote %s (ssid %d bytes, %s)", path, cfg.ssid_len, cfg.psk[0] ? "WPA-PSK" : "open");
+
+    /* 2. shadow: replace root's hash, keep every other line and field */
+    char hash[128];
+    if (make_hash(cfg.rootpw, hash, sizeof hash)) { snprintf(err, errsz, "mkpasswd failed"); return -1; }
+    snprintf(path, sizeof path, "%s/shadow", AKS_ETC);
+    FILE *f = fopen(path, "r");
+    int have_root = 0;
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            if (!strncmp(line, "root:", 5)) {
+                char *rest = strchr(line + 5, ':');
+                buf_printf(&b, "root:%s", hash);
+                if (rest) buf_add(&b, rest, strlen(rest)); else buf_add(&b, ":0:0:99999:7:::\n", 16);
+                if (b.p[b.n - 1] != '\n') buf_add(&b, "\n", 1);
+                have_root = 1;
+            } else
+                buf_add(&b, line, strlen(line));
+        }
+        fclose(f);
+    }
+    if (!have_root) buf_printf(&b, "root:%s:0:0:99999:7:::\n", hash);
+    rc = write_atomic(path, b.p, b.n, 0600);
+    free(b.p); b = (struct buf){ 0 };
+    if (rc) { snprintf(err, errsz, "could not write %s: %s", path, strerror(errno)); return -1; }
+    logline("wrote %s (root password changed)", path);
+
+    /* 3. ak_setup.conf (read by our main.sh) */
+    buf_printf(&b, "# written by setupd\ntelnet=%d\nftp=%d\n", cfg.telnet, cfg.ftp);
+    snprintf(path, sizeof path, "%s/ak_setup.conf", AKS_ETC);
+    rc = write_atomic(path, b.p, b.n, 0644);
+    free(b.p);
+    if (rc) { snprintf(err, errsz, "could not write %s: %s", path, strerror(errno)); return -1; }
+    logline("wrote %s (telnet=%d ftp=%d)", path, cfg.telnet, cfg.ftp);
+    sync();
+    return 0;
+}
+
+/* -------------------------------------------------------- the sequencer */
+
+static void run_next(void);
+
+static void fail_step(int i, const char *why)
+{
+    steps[i].state = ST_FAIL;
+    if (why && !error_msg[0]) snprintf(error_msg, sizeof error_msg, "%s", why);
+    if (!error_msg[0]) snprintf(error_msg, sizeof error_msg, "step \"%s\" failed", steps[i].id);
+    phase = PH_FAILED;
+    logline("step %s FAILED: %s", steps[i].id, error_msg);
+}
+
+static void run_next(void)
+{
+    while (cur_step < NSTEPS) {
+        struct step *s = &steps[cur_step];
+        if (s->state == ST_OK || s->state == ST_SKIP) { cur_step++; continue; }
+        if (mode == MODE_BACKUP && cur_step > STEP_BACKUP) {
+            for (int i = cur_step; i < NSTEPS; i++) steps[i].state = ST_SKIP;
+            phase = PH_DONE;
+            logline("backup finished; nothing else to do. Remove the card, or restart with the button.");
+            return;
+        }
+        s->state = ST_RUNNING; s->pct = 0; s->msg[0] = 0;
+        error_msg[0] = 0;
+        logline("step %s: %s", s->id, s->title);
+        if (cur_step == STEP_SETTINGS) {
+            char err[300] = "";
+            if (do_settings(err, sizeof err)) { fail_step(cur_step, err); return; }
+            s->state = ST_OK; s->pct = 100;
+            cur_step++;
+            continue;
+        }
+        if (cur_step == STEP_FINISH) {
+            phase = PH_REBOOTING;
+            logline("all steps done; renaming the flag file and restarting");
+            if (!dryrun) {
+                /* the card gets unmounted: continue the log in /tmp */
+                char p[512];
+                snprintf(p, sizeof p, "%s/setup.log", AKS_DIR);
+                log_open(p);
+            }
+        }
+        if (job_start(JOB_STEP, s->id)) { fail_step(cur_step, "cannot start setup.sh"); return; }
+        return;
+    }
+    phase = PH_DONE;
+}
+
+static void job_handle_done(int rc)
+{
+    if (job.kind == JOB_DETECT) {
+        phase = PH_IDLE;
+        if (rc) { info_set("supported", "0"); if (!info_get("reason")[0]) info_set("reason", "detection failed"); }
+        logline("unit check: supported=%s %s", info_get("supported"), info_get("reason"));
+        return;
+    }
+    if (job.kind == JOB_RESTORE) {
+        if (rc == 0) { phase = PH_RESTORED; app_dirty = 0; logline("stock APP restored and verified"); }
+        else { phase = PH_FAILED; if (!error_msg[0]) snprintf(error_msg, sizeof error_msg, "restore failed (%d)", rc); logline("restore FAILED"); }
+        return;
+    }
+    if (job.kind == JOB_REBOOT) {                  /* only returns in a dry run or on error */
+        phase = rc ? PH_FAILED : PH_DONE;
+        if (rc && !error_msg[0]) snprintf(error_msg, sizeof error_msg, "reboot failed");
+        return;
+    }
+    struct step *s = &steps[cur_step];
+    if (rc) { char why[64]; snprintf(why, sizeof why, "step \"%s\" failed (exit %d)", s->id, rc); fail_step(cur_step, why); return; }
+    s->state = ST_OK; s->pct = 100;
+    logline("step %s ok", s->id);
+    if (cur_step == STEP_FINISH) { phase = PH_DONE; return; }   /* dry run: finish returns */
+    cur_step++;
+    run_next();
+}
+
+/* ------------------------------------------------- /usr process sweep */
+/* With the vendor daemons stubbed nothing should run from /usr, which is the
+ * partition being overwritten. Anything that does is killed (and logged).
+ * The vendor watchdog is left to the feeder's --takeover, which must kill it
+ * itself to reopen /dev/watchdog in time. */
+
+static void sweep(void)
+{
+    DIR *d = opendir("/proc");
+    struct dirent *e;
+    char p[64], exe[256];
+    if (!d) return;
+    while ((e = readdir(d))) {
+        int pid = atoi(e->d_name);
+        if (pid <= 1 || pid == getpid() || pid == getppid()) continue;
+        snprintf(p, sizeof p, "/proc/%d/exe", pid);
+        ssize_t n = readlink(p, exe, sizeof exe - 1);
+        if (n <= 0) continue;
+        exe[n] = 0;
+        size_t ul = strlen(AKS_USR);
+        if (strncmp(exe, AKS_USR, ul) || exe[ul] != '/' || !strcmp(exe + ul, "/bin/watchdog")) continue;
+        if (kill(pid, SIGKILL) == 0) logline("stopped %s (pid %d): setup mode runs nothing from /usr", exe, pid);
+    }
+    closedir(d);
+}
+
+/* --------------------------------------------------------------- form */
+
+static int hexval(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* urlencoded field -> out (NUL-terminated), returns decoded length or -1 if absent/too long */
+static int form_get(const char *body, const char *key, char *out, int outsz)
+{
+    size_t kl = strlen(key);
+    const char *p = body;
+    while (p && *p) {
+        if (!strncmp(p, key, kl) && p[kl] == '=') {
+            p += kl + 1;
+            int n = 0;
+            while (*p && *p != '&') {
+                int c = *p++;
+                if (c == '+') c = ' ';
+                else if (c == '%' && hexval(p[0]) >= 0 && hexval(p[1]) >= 0) { c = hexval(p[0]) * 16 + hexval(p[1]); p += 2; }
+                if (n >= outsz - 1) return -1;
+                out[n++] = (char)c;
+            }
+            out[n] = 0;
+            return n;
+        }
+        p = strchr(p, '&');
+        if (p) p++;
+    }
+    return -1;
+}
+
+static int has_ctrl(const char *s, int n)
+{
+    for (int i = 0; i < n; i++) if ((unsigned char)s[i] < 0x20 || s[i] == 0x7f) return 1;
+    return 0;
+}
+
+static const char *parse_settings(const char *body)
+{
+    char pw2[65];
+    int n;
+    memset(&cfg, 0, sizeof cfg);
+    n = form_get(body, "ssid", cfg.ssid, sizeof cfg.ssid);
+    if (n < 1) return "WiFi name: 1 to 32 bytes";
+    if (memchr(cfg.ssid, 0, n) || has_ctrl(cfg.ssid, n)) return "WiFi name contains control characters";
+    cfg.ssid_len = n;
+    n = form_get(body, "psk", cfg.psk, sizeof cfg.psk);
+    if (n < 0) n = 0, cfg.psk[0] = 0;
+    if (n && (n < 8 || n > 63)) return "WiFi password: 8 to 63 characters (or empty for an open network)";
+    for (int i = 0; i < n; i++)
+        if ((unsigned char)cfg.psk[i] < 0x20 || (unsigned char)cfg.psk[i] > 0x7e)
+            return "WiFi password: only printable ASCII characters";
+    n = form_get(body, "rootpw", cfg.rootpw, sizeof cfg.rootpw);
+    if (n < 6) return "Camera password: 6 to 64 characters";
+    if (has_ctrl(cfg.rootpw, n)) return "Camera password contains control characters";
+    if (form_get(body, "rootpw2", pw2, sizeof pw2) != n || strcmp(pw2, cfg.rootpw)) return "The two camera passwords differ";
+    memset(pw2, 0, sizeof pw2);
+    char v[8];
+    cfg.telnet = form_get(body, "telnet", v, sizeof v) > 0 && v[0] == '1';
+    cfg.ftp = form_get(body, "ftp", v, sizeof v) > 0 && v[0] == '1';
+    cfg.set = 1;
+    return NULL;
+}
+
+/* --------------------------------------------------------------- status */
+
+static int busy(void) { return job.pid >= 0 || phase == PH_RUNNING || phase == PH_RESTORING || phase == PH_REBOOTING || phase == PH_DETECTING; }
+
+static void status_json(struct buf *b)
+{
+    int supported = !strcmp(info_get("supported"), "1");
+    int idle_like = !busy() && (phase == PH_IDLE || phase == PH_FAILED || phase == PH_RESTORED);
+    buf_printf(b, "{\"phase\":\"%s\",\"mode\":\"%s\",\"dryrun\":%d,\"busy\":%d,\"app_dirty\":%d,\"uptime\":%.0f,\"error\":",
+               ph_name[phase], mode == MODE_BACKUP ? "backup" : "install", dryrun, busy(), app_dirty, uptime());
+    buf_json_str(b, error_msg);
+    buf_printf(b, ",\"cur\":%d,\"steps\":[", cur_step);
+    for (int i = 0; i < NSTEPS; i++) {
+        buf_printf(b, "%s{\"id\":\"%s\",\"title\":", i ? "," : "", steps[i].id);
+        buf_json_str(b, steps[i].title);
+        buf_printf(b, ",\"state\":\"%s\",\"pct\":%d,\"msg\":", st_name[steps[i].state], steps[i].pct);
+        buf_json_str(b, steps[i].msg);
+        buf_add(b, "}", 1);
+    }
+    buf_add(b, "],\"info\":{", 10);
+    for (int i = 0; i < ninfo; i++) {
+        if (i) buf_add(b, ",", 1);
+        buf_json_str(b, info_k[i]); buf_add(b, ":", 1); buf_json_str(b, info_v[i]);
+    }
+    buf_printf(b, "},\"settings\":{\"set\":%d,\"ssid\":", cfg.set);
+    char ssid[33];
+    snprintf(ssid, sizeof ssid, "%.*s", cfg.ssid_len, cfg.ssid);
+    buf_json_str(b, ssid);
+    buf_printf(b, ",\"telnet\":%d,\"ftp\":%d},", cfg.telnet, cfg.ftp);
+    buf_printf(b, "\"can\":{\"install\":%d,\"backup\":%d,\"retry\":%d,\"restore\":%d,\"reboot\":%d},\"log\":[",
+               idle_like && supported, idle_like, !busy() && phase == PH_FAILED && cfg.set && cur_step < NSTEPS,
+               !busy() && !strcmp(info_get("backup_ok"), "1") && phase != PH_DONE,
+               !busy() && !app_dirty && phase != PH_DONE);
+    for (int i = 0; i < ring_n; i++) {
+        int k = (ring_head - ring_n + i + LOG_LINES) % LOG_LINES;
+        if (i) buf_add(b, ",", 1);
+        buf_json_str(b, ring[k]);
+    }
+    buf_add(b, "]}", 2);
+}
+
+/* ---------------------------------------------------------------- actions */
+
+static const char *act_install(const char *body, int backup_only)
+{
+    if (busy()) return "busy";
+    if (!(phase == PH_IDLE || phase == PH_FAILED || phase == PH_RESTORED)) return "not now";
+    if (!backup_only) {
+        if (strcmp(info_get("supported"), "1")) return "this camera is not supported for installing (backup only)";
+        const char *e = parse_settings(body);
+        if (e) return e;
+    }
+    for (int i = 0; i < NSTEPS; i++) { steps[i].state = ST_PENDING; steps[i].pct = 0; steps[i].msg[0] = 0; }
+    mode = backup_only ? MODE_BACKUP : MODE_INSTALL;
+    cur_step = 0;
+    error_msg[0] = 0;
+    phase = PH_RUNNING;
+    if (backup_only) logline("backup only requested");
+    else logline("install requested: ssid %d bytes, telnet=%d ftp=%d%s", cfg.ssid_len, cfg.telnet, cfg.ftp,
+                 dryrun ? " (DRY RUN)" : "");
+    run_next();
+    return NULL;
+}
+
+static const char *act_retry(void)
+{
+    if (busy() || phase != PH_FAILED || !cfg.set || cur_step >= NSTEPS) return "nothing to retry";
+    steps[cur_step].state = ST_PENDING;
+    phase = PH_RUNNING;
+    logline("retry from step %s", steps[cur_step].id);
+    run_next();
+    return NULL;
+}
+
+static const char *act_restore(void)
+{
+    if (busy()) return "busy";
+    if (strcmp(info_get("backup_ok"), "1")) return "no verified backup on the card";
+    error_msg[0] = 0;
+    phase = PH_RESTORING;
+    logline("restore of the stock APP requested");
+    if (job_start(JOB_RESTORE, "restore")) { phase = PH_FAILED; return "cannot start setup.sh"; }
+    return NULL;
+}
+
+static const char *act_reboot(void)
+{
+    if (busy()) return "busy";
+    if (app_dirty) return "the APP partition is partly written: retry the flash or restore stock first";
+    phase = PH_REBOOTING;
+    logline("restart requested");
+    if (!dryrun) { char p[512]; snprintf(p, sizeof p, "%s/setup.log", AKS_DIR); log_open(p); }
+    if (job_start(JOB_REBOOT, "reboot")) { phase = PH_FAILED; return "cannot start setup.sh"; }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ HTTP */
+
+#define MAXC 8
+struct conn { int fd; char in[8192]; int inlen; struct buf out; size_t off; double t0; };
+static struct conn conns[MAXC];
+
+static void respond(struct conn *c, const char *status, const char *ctype, const char *extra,
+                    const char *body, size_t blen)
+{
+    buf_printf(&c->out, "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+               "Cache-Control: no-store\r\nConnection: close\r\n%s\r\n",
+               status, ctype, blen, extra ? extra : "");
+    buf_add(&c->out, body, blen);
+}
+
+static void redirect(struct conn *c)
+{
+    char loc[128];
+    snprintf(loc, sizeof loc, "Location: http://%s/\r\n", AKS_IP);
+    respond(c, "302 Found", "text/html", loc, "", 0);
+}
+
+static void respond_result(struct conn *c, const char *err)
+{
+    struct buf b = { 0 };
+    if (err) { buf_add(&b, "{\"ok\":0,\"error\":", 16); buf_json_str(&b, err); buf_add(&b, "}", 1); }
+    else buf_add(&b, "{\"ok\":1}", 8);
+    respond(c, err ? "409 Conflict" : "200 OK", "application/json", NULL, b.p, b.n);
+    free(b.p);
+}
+
+static void http_handle(struct conn *c, char *req, char *body)
+{
+    char method[8] = "", path[256] = "", host[128] = "";
+    sscanf(req, "%7s %255s", method, path);
+    char *h = strcasestr(req, "\r\nHost:");
+    if (h) { h += 7; while (*h == ' ') h++; sscanf(h, "%127[^\r\n: ]", host); }
+    char *q = strchr(path, '?');
+    if (q) *q = 0;
+    int ours = !host[0] || !strcmp(host, AKS_IP);
+
+    if (!strcmp(method, "GET") && (!strcmp(path, "/") || !strcmp(path, "/index.html"))) {
+        if (!ours) { redirect(c); return; }       /* captive portal: someone else's site */
+        respond(c, "200 OK", "text/html; charset=utf-8", NULL, (const char *)page_html, page_html_len);
+    } else if (!strcmp(method, "GET") && !strcmp(path, "/api/status")) {
+        struct buf b = { 0 };
+        status_json(&b);
+        respond(c, "200 OK", "application/json", NULL, b.p, b.n);
+        free(b.p);
+    } else if (!strcmp(method, "POST") && !strncmp(path, "/api/", 5)) {
+        const char *a = path + 5, *err;
+        if (!strcmp(a, "install")) err = act_install(body, 0);
+        else if (!strcmp(a, "backup")) err = act_install(body, 1);
+        else if (!strcmp(a, "retry")) err = act_retry();
+        else if (!strcmp(a, "restore")) err = act_restore();
+        else if (!strcmp(a, "reboot")) err = act_reboot();
+        else err = "unknown action";
+        respond_result(c, err);
+    } else
+        redirect(c);    /* /generate_204, /hotspot-detect.html, /ncsi.txt, ...: open the portal */
+}
+
+static void conn_close(struct conn *c)
+{
+    if (c->fd >= 0) close(c->fd);
+    free(c->out.p);
+    memset(c, 0, sizeof *c);
+    c->fd = -1;
+}
+
+static void conn_read(struct conn *c)
+{
+    ssize_t n = read(c->fd, c->in + c->inlen, sizeof c->in - 1 - c->inlen);
+    if (n <= 0) { if (n < 0 && (errno == EAGAIN || errno == EINTR)) return; conn_close(c); return; }
+    c->inlen += n;
+    c->in[c->inlen] = 0;
+    char *end = strstr(c->in, "\r\n\r\n");
+    if (!end) { if (c->inlen >= (int)sizeof c->in - 1) conn_close(c); return; }
+    *end = 0;
+    char *body = end + 4;
+    long clen = 0;
+    char *cl = strcasestr(c->in, "\r\nContent-Length:");
+    if (cl) clen = strtol(cl + 17, NULL, 10);
+    if (clen < 0 || clen > 4096) { conn_close(c); return; }
+    if (c->in + c->inlen - body < clen) { *end = '\r'; return; }   /* wait for the rest */
+    body[clen] = 0;
+    http_handle(c, c->in, body);
+    memset(c->in, 0, sizeof c->in);               /* the form had passwords in it */
+    c->inlen = -1;                                /* request done, now writing */
+}
+
+static void conn_write(struct conn *c)
+{
+    ssize_t n = write(c->fd, c->out.p + c->off, c->out.n - c->off);
+    if (n < 0) { if (errno != EAGAIN && errno != EINTR) conn_close(c); return; }
+    c->off += n;
+    if (c->off >= c->out.n) conn_close(c);
+}
+
+/* ------------------------------------------------------------------- DNS */
+/* Every A query gets our address (TTL 10 s); other types get an empty NOERROR. */
+
+static void dns_handle(int s, struct in_addr ip)
+{
+    unsigned char q[512], r[512];
+    struct sockaddr_in from;
+    socklen_t fl = sizeof from;
+    ssize_t n = recvfrom(s, q, sizeof q, 0, (struct sockaddr *)&from, &fl);
+    if (n < 12 || (q[2] & 0x80) || ((q[2] >> 3) & 0x0f) || q[4] || q[5] != 1) return;
+    int i = 12;
+    while (i < n && q[i]) { if (q[i] & 0xc0) return; i += q[i] + 1; }
+    if (i + 5 > n) return;
+    int qtype = q[i + 1] << 8 | q[i + 2];
+    int qend = i + 5;
+    memcpy(r, q, qend);
+    r[2] = 0x84 | (q[2] & 0x01);    /* response, authoritative, RD copied */
+    r[3] = 0x80;                    /* RA, NOERROR */
+    int an = qtype == 1 || qtype == 255;
+    r[6] = 0; r[7] = an; r[8] = r[9] = r[10] = r[11] = 0;
+    int len = qend;
+    if (an) {
+        static const unsigned char rr[] = { 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4 };
+        memcpy(r + len, rr, sizeof rr); len += sizeof rr;
+        memcpy(r + len, &ip.s_addr, 4); len += 4;
+    }
+    sendto(s, r, len, 0, (struct sockaddr *)&from, fl);
+}
+
+/* ---------------------------------------------------------------- server */
+
+static int listen_on(int type, int port)
+{
+    int s = socket(AF_INET, type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int one = 1;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = INADDR_ANY };
+    if (s < 0) return -1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(s, (struct sockaddr *)&a, sizeof a) < 0 || (type == SOCK_STREAM && listen(s, 8) < 0)) {
+        close(s); return -1;
+    }
+    return s;
+}
+
+static int serve_main(void)
+{
+    int http_port = atoi(env("AKS_HTTP_PORT", "80")), dns_port = atoi(env("AKS_DNS_PORT", "53"));
+    struct in_addr ip;
+    char p[512];
+    if (inet_pton(AF_INET, AKS_IP, &ip) != 1) { fprintf(stderr, "bad AKS_IP\n"); return 2; }
+    signal(SIGPIPE, SIG_IGN);
+    if (chdir("/") < 0) {}
+    log_open(env("AKS_LOG", (snprintf(p, sizeof p, "%s/ak_setup/setup.log", AKS_SD), p)));
+    if (log_fd < 0) { snprintf(p, sizeof p, "%s/setup.log", AKS_DIR); log_open(p); }
+    int hs = listen_on(SOCK_STREAM, http_port);
+    int ds = listen_on(SOCK_DGRAM, dns_port);
+    logline("setupd started: http :%d %s, dns :%d %s, log %s%s", http_port, hs >= 0 ? "ok" : "FAILED",
+            dns_port, ds >= 0 ? "ok" : "FAILED", log_path, dryrun ? ", DRY RUN" : "");
+    if (hs < 0) return 1;
+    for (int i = 0; i < MAXC; i++) conns[i].fd = -1;
+    if (job_start(JOB_DETECT, "detect")) { phase = PH_IDLE; info_set("supported", "0"); info_set("reason", "cannot run setup.sh"); }
+    double t_start = uptime(), t_sweep = 0;
+
+    for (;;) {
+        struct pollfd pf[MAXC + 3];
+        int np = 0, ci[MAXC];
+        pf[np++] = (struct pollfd){ hs, POLLIN, 0 };
+        if (ds >= 0) pf[np++] = (struct pollfd){ ds, POLLIN, 0 };
+        int jfd = -1;
+        if (job.fd >= 0) { jfd = np; pf[np++] = (struct pollfd){ job.fd, POLLIN, 0 }; }
+        int cbase = np;
+        for (int i = 0; i < MAXC; i++) {
+            if (conns[i].fd < 0) continue;
+            ci[np - cbase] = i;
+            pf[np++] = (struct pollfd){ conns[i].fd, conns[i].inlen >= 0 ? POLLIN : POLLOUT, 0 };
+        }
+        int r = poll(pf, np, 500);
+        if (r < 0 && errno != EINTR) { logline("poll: %s", strerror(errno)); sleep_ms(200); }
+        if (r > 0) {
+            if (pf[0].revents & POLLIN) {
+                int fd = accept4(hs, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                if (fd >= 0) {
+                    int k;
+                    for (k = 0; k < MAXC && conns[k].fd >= 0; k++) {}
+                    if (k == MAXC) close(fd);
+                    else { memset(&conns[k], 0, sizeof conns[k]); conns[k].fd = fd; conns[k].t0 = uptime(); }
+                }
+            }
+            if (ds >= 0 && (pf[1].revents & POLLIN)) dns_handle(ds, ip);
+            if (jfd >= 0 && pf[jfd].revents) job_read();
+            for (int k = cbase; k < np; k++) {
+                struct conn *c = &conns[ci[k - cbase]];
+                if (c->fd < 0 || !pf[k].revents) continue;
+                if (pf[k].revents & (POLLERR | POLLHUP | POLLNVAL)) { conn_close(c); continue; }
+                if (c->inlen >= 0) conn_read(c); else conn_write(c);
+            }
+        }
+        job_poll_exit();
+        double now = uptime();
+        for (int i = 0; i < MAXC; i++)
+            if (conns[i].fd >= 0 && now - conns[i].t0 > 15) conn_close(&conns[i]);
+        if (sweep_on && now - t_sweep >= (now - t_start < 120 ? 2 : 30)) { sweep(); t_sweep = now; }
+        led_update();
+    }
+}
+
+/* -------------------------------------------------------------- watchdog */
+
+static int find_vendor_watchdog(int do_kill)
+{
+    DIR *d = opendir("/proc");
+    struct dirent *e;
+    int found = 0;
+    if (!d) return 0;
+    while ((e = readdir(d))) {
+        int pid = atoi(e->d_name);
+        char p[64], a[64] = "";
+        if (pid <= 1 || pid == getpid()) continue;
+        snprintf(p, sizeof p, "/proc/%d/cmdline", pid);
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, a, sizeof a - 1);
+        close(fd);
+        if (n <= 0) continue;
+        a[n] = 0;
+        if (strcmp(a, "/usr/bin/watchdog")) continue;
+        found++;
+        if (do_kill) kill(pid, SIGKILL);
+    }
+    closedir(d);
+    return found;
+}
+
+static int wdt_main(int argc, char **argv)
+{
+    const char *pidfile = NULL;
+    int takeover = 0, fd = -1;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--takeover")) takeover = 1;
+        else if (!strcmp(argv[i], "-p") && i + 1 < argc) pidfile = argv[++i];
+    }
+    /* Only SIGKILL stops us: setup scripts and stray killalls must not. */
+    int sigs[] = { SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM };
+    for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) signal(sigs[i], SIG_IGN);
+    setpriority(PRIO_PROCESS, 0, -10);
+    if (pidfile) { FILE *f = fopen(pidfile, "w"); if (f) { fprintf(f, "%d\n", getpid()); fclose(f); } }
+
+    if (takeover) {
+        /* The vendor daemon will open /dev/watchdog (single open). Opening it
+         * first would make its open fail, with unknown results, so wait for it,
+         * kill it, and reopen within milliseconds (open itself feeds). */
+        int i;
+        for (i = 0; i < 120 * 20 && !find_vendor_watchdog(0); i++) sleep_ms(50);
+        if (i < 120 * 20) { sleep_ms(1000); find_vendor_watchdog(1); fprintf(stderr, "wdt: killed vendor watchdog\n"); }
+        else fprintf(stderr, "wdt: no vendor watchdog after 120 s\n");
+    }
+    for (int i = 0; i < 250 && fd < 0; i++) {     /* up to 5 s */
+        fd = open("/dev/watchdog", O_WRONLY | O_CLOEXEC);
+        if (fd >= 0) break;
+        if (errno == EBUSY && takeover) find_vendor_watchdog(1);
+        if (errno != EBUSY && errno != EINTR) break;
+        sleep_ms(20);
+    }
+    if (fd < 0) { fprintf(stderr, "wdt: cannot open /dev/watchdog: %s\n", strerror(errno)); return 1; }
+    fprintf(stderr, "wdt: feeding /dev/watchdog every 1 s\n");
+    for (;;) {
+        if (ioctl(fd, WDIOC_KEEPALIVE, 0) < 0) write_all(fd, "1", 1);
+        sleep_ms(1000);
+    }
+}
+
+/* ------------------------------------------------------------------- pad */
+
+static int pad_main(int argc, char **argv)
+{
+    if (argc != 4) { fprintf(stderr, "usage: setupd pad FILE SIZE\n"); return 2; }
+    long long want = atoll(argv[3]);
+    int fd = open(argv[2], O_WRONLY | O_APPEND | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) < 0) { perror(argv[2]); return 1; }
+    if (st.st_size > want) { fprintf(stderr, "%s is %lld bytes, more than %lld\n", argv[2], (long long)st.st_size, want); return 1; }
+    char ff[65536];
+    memset(ff, 0xff, sizeof ff);
+    for (long long left = want - st.st_size; left > 0;) {
+        size_t n = left < (long long)sizeof ff ? (size_t)left : sizeof ff;
+        if (write_all(fd, ff, n) < 0) { perror("write"); return 1; }
+        left -= n;
+    }
+    if (fsync(fd) < 0 || close(fd) < 0) { perror("close"); return 1; }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ main */
+
+int main(int argc, char **argv)
+{
+    const char *me = strrchr(argv[0], '/');
+    me = me ? me + 1 : argv[0];
+    if (!strcmp(me, "watchdog") || !strcmp(me, "cmdserver") || !strcmp(me, "msgserver") || !strcmp(me, "anyka_ipc"))
+        return 0;                                  /* stub over a vendor daemon */
+    if (argc > 1 && !strcmp(argv[1], "wdt")) return wdt_main(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "pad")) return pad_main(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "serve")) {
+        fprintf(stderr, "usage: setupd [serve] | wdt [-p PIDFILE] [--takeover] | pad FILE SIZE\n");
+        return 2;
+    }
+    AKS_DIR = env("AKS_DIR", "/tmp/ak_setup");
+    AKS_SD = env("AKS_SD", "/tmp/sd");
+    AKS_ETC = env("AKS_ETC", "/etc/config");
+    AKS_IP = env("AKS_IP", "172.14.10.1");
+    AKS_LED = env("AKS_LED", "/sys/class/leds/state_led");
+    AKS_USR = env("AKS_USR", "/usr");
+    dryrun = !strcmp(env("AKS_DRYRUN", "0"), "1");
+    sweep_on = strcmp(env("AKS_SWEEP", "1"), "0") != 0;
+    return serve_main();
+}
