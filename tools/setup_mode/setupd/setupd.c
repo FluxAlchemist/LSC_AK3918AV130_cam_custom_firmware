@@ -26,7 +26,7 @@
  * Settings (step "settings") are written here, not in the shell script, so passwords never
  * pass through a shell, a command line or the environment: wpa_supplicant.conf (SSID as hex),
  * shadow (MD5-crypt from busybox "mkpasswd -m md5 -P 0" over a pipe, checked with crypt()),
- * ak_setup.conf (telnet=, ftp=).
+ * ak_setup.conf (telnet=, ftp=, hostname=).
  *
  * Environment (defaults are the real setup mode; the dev test overrides them):
  *   AKS_DIR=/tmp/ak_setup   tools + setup.sh      AKS_SD=/tmp/sd       card root
@@ -226,7 +226,7 @@ static const char *info_get(const char *k)
 
 /* settings from the form, kept in RAM only */
 static struct { int set; char ssid[33]; int ssid_len; char psk[64]; char rootpw[65];
-                int telnet, ftp; } cfg;
+                char hostname[64]; int telnet, ftp; } cfg;     /* hostname "" = main.sh default */
 
 /* --------------------------------------------------------------------- LED */
 
@@ -681,11 +681,13 @@ static int do_settings(char *err, size_t errsz)
 
     /* 3. ak_setup.conf (read by our main.sh) */
     buf_printf(&b, "# written by setupd\ntelnet=%d\nftp=%d\n", cfg.telnet, cfg.ftp);
+    if (cfg.hostname[0]) buf_printf(&b, "hostname=%s\n", cfg.hostname);   /* DHCP name, routers show it */
     snprintf(path, sizeof path, "%s/ak_setup.conf", AKS_ETC);
     rc = write_atomic(path, b.p, b.n, 0644);
     free(b.p);
     if (rc) { snprintf(err, errsz, "could not write %s: %s", path, strerror(errno)); return -1; }
-    logline("wrote %s (telnet=%d ftp=%d)", path, cfg.telnet, cfg.ftp);
+    logline("wrote %s (telnet=%d ftp=%d hostname=%s)", path, cfg.telnet, cfg.ftp,
+            cfg.hostname[0] ? cfg.hostname : "default");
     sync();
     return 0;
 }
@@ -862,6 +864,19 @@ static const char *parse_settings(const char *body)
     if (form_get(body, "rootpw2", pw2, sizeof pw2) != n || strcmp(pw2, cfg.rootpw)) return "The two camera passwords differ";
     memset(pw2, 0, sizeof pw2);
     char v[8];
+    /* Device name: "IPC-" + the user's part. Letters, digits and '-' only (RFC 1123:
+     * '_' is not allowed, and dnsmasq-type routers drop names with it), no '-' at
+     * either end, 63 chars in all. Empty: main.sh's default (IPCamera). */
+    char name[64];
+    n = form_get(body, "hostname", name, sizeof name);
+    if (n > 0) {
+        if (n > 59) return "Device name: at most 59 characters after IPC-";
+        for (int i = 0; i < n; i++)
+            if (!isalnum((unsigned char)name[i]) && name[i] != '-')
+                return "Device name: only letters, digits and - (no spaces or _)";
+        if (name[0] == '-' || name[n - 1] == '-') return "Device name must not start or end with -";
+        snprintf(cfg.hostname, sizeof cfg.hostname, "IPC-%s", name);
+    }
     cfg.telnet = form_get(body, "telnet", v, sizeof v) > 0 && v[0] == '1';
     cfg.ftp = form_get(body, "ftp", v, sizeof v) > 0 && v[0] == '1';
     cfg.set = 1;
@@ -896,6 +911,8 @@ static void status_json(struct buf *b)
     char ssid[33];
     snprintf(ssid, sizeof ssid, "%.*s", cfg.ssid_len, cfg.ssid);
     buf_json_str(b, ssid);
+    buf_printf(b, ",\"hostname\":");
+    buf_json_str(b, cfg.hostname);
     buf_printf(b, ",\"telnet\":%d,\"ftp\":%d},", cfg.telnet, cfg.ftp);
     buf_printf(b, "\"can\":{\"install\":%d,\"backup\":%d,\"retry\":%d,\"restore\":%d,\"reboot\":%d},\"log\":[",
                idle_like && supported, idle_like, !busy() && phase == PH_FAILED && cfg.set && cur_step < NSTEPS,

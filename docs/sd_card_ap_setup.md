@@ -1,11 +1,12 @@
 # SD-Card Setup Mode (AP + Phone Setup Page) — Findings & Design
 
-> **Status (2026-10-30): BUILT, tested on the PC, not yet on hardware.** `setupd`, the card's
-> entry script, the on-camera build pipeline and the card builder exist (§3, §7). The whole
-> flow passes 47 checks in an emulated run on the PC (real ARM binaries under qemu against
-> this unit's stock dump, §7.3). The hardware tests in §4 (T2–T5, T7, T8) are still to be run;
-> T1 (hostapd) and T6 (clean image) passed. The SD-card update hook (§3.6 item 7) is
-> hardware-tested.
+> **Status (2026-10-30): BUILT and WORKING on hardware (one unit).** `setupd`, the card's entry
+> script, the on-camera build pipeline and the card builder (§3, §7) took this camera from
+> stock to the clean image four times from a phone (T8b and re-runs, §4), with the backup kept,
+> 0 flash retries and the settings applied (WiFi, root password, Telnet/FTP, device name).
+> Sounds and LED patterns work. The emulated end-to-end test passes 57/57 (§7.3). The SD-card
+> update hook (§3.6 item 7) restored stock and reset the root password on hardware. Only tested
+> on this unit's kernel build: others get backup only unless `ak_setup/allow_untested` is set.
 
 Goal: install or update this firmware **starting from a stock camera, with no UART and no
 telnet**. Put files on a MicroSD card, power the camera on, and it starts its own WiFi access
@@ -276,7 +277,10 @@ One static C program (zig cc, arm-linux-musleabi, arm926ej-s, 125 KB), single-th
   `connecttest.txt`, ...). **DNS :53** answers every A query with 172.14.10.1 (TTL 10 s) and
   other types with an empty NOERROR. udhcpd hands out 172.14.10.1 as router and DNS.
 - **Form**: home WiFi SSID (1–32 bytes) + password (8–63 printable ASCII, or empty for an open
-  network), root password twice (6–64 chars, no control characters), Telnet / FTP checkboxes.
+  network), **device name** `IPC-<name>` (what the router shows: letters, digits and `-`, up to
+  59 after the prefix, no `-` at either end; `_` is refused because dnsmasq-type routers drop
+  such DHCP names; empty = `IPCamera`), root password twice (6–64 chars, no control
+  characters), Telnet / FTP checkboxes.
   Kept in RAM only, never logged.
 - **Unit check** at start (`setup.sh detect`): partition layout from `/proc/mtd` (8 partitions,
   APP 5 MiB at mtd7), the modules and files the clean image needs, a sensor driver, the payload's
@@ -294,7 +298,9 @@ One static C program (zig cc, arm-linux-musleabi, arm926ej-s, 125 KB), single-th
   - `passwd`: if root's password field is not `x`, it is set to `x` (other lines and fields kept).
     busybox login only consults shadow when the field is `x`; this unit had root's hash inline
     there (T8b), so the shadow change alone left the old password working.
-  - `ak_setup.conf`: `telnet=0|1`, `ftp=0|1` (read by our main.sh).
+  - `ak_setup.conf`: `telnet=0|1`, `ftp=0|1`, `hostname=IPC-<name>` (read by our main.sh, which
+    checks the name again, sets it as the system hostname and sends it as the DHCP host name;
+    a bad or missing value falls back to `IPCamera`, the old fixed name).
   - Each file: write `.new`, fsync, rename, fsync the directory, read back and compare.
 - **LED** (`state_led`, kernel `timer` trigger, so it keeps blinking with no process): 1 s blink
   = waiting for the phone, 200 ms = working, 100 ms = writing flash, short flash every second =
@@ -326,8 +332,9 @@ setupd never blocks on the speaker (except the success jingle, which must finish
 reboot); if `/dev/pcmC0D0p` can't be opened there is simply no sound. Off: `sound=off` in
 `_ht_ap_mode.conf`, or the Sound button on the page. **Heard on hardware 2026-10-30 (T8b re-run): all worked well** (owner).
 The flash step was silent in that run; on request it now has its own faster tick (`flashtick`,
-G5 40 ms every 2 s) while APP is written (not yet heard). Speaker DMA during the write is not a
-risk to the result: flash_tool verifies every chunk and setup.sh the whole partition.
+G5 40 ms every 2 s) while APP is written. In the last run it played during the whole write with
+0/1280 chunks retried and the same 20 s write time, as expected: flash_tool verifies every
+chunk and setup.sh the whole partition, so interference would show up as retries.
 
 ### 3.4 The steps after "Install" (`setup.sh`, one at a time, driven by setupd)
 
@@ -431,9 +438,10 @@ entry point, so the clean image replaces the whole stock init chain behind it wi
      About 40 s from reboot to the camera back on WiFi.
    - Hardware watchdog: killing the feeder resets the board after **~7 s**, so it is a
      dependable reboot path.
-   - Not yet tested: the settings items (`wpa_supplicant.conf`, `ak_setup.conf`,
-     `reset_password`), a restore of stock via `mtdblock7.bin`, a flash failure, and whether
-     `reboot -f` itself works (the fixed updater now logs it when it falls back).
+   - Restore of stock via `mtdblock7.bin` as `app.squashfs`: works (T8a, and before every
+     setup re-run). `reset_password`: works (2026-10-30, with the passwd fix).
+   - Not yet tested: the `wpa_supplicant.conf`/`ak_setup.conf` items, a flash failure, and
+     whether `reboot -f` itself works (the fixed updater now logs it when it falls back).
 
 **Contents:**
 
@@ -491,8 +499,8 @@ Watchdog single-open can also be confirmed directly on the clean image (optional
 
 ## 5. Open questions
 
-1. ~~Settings for v1~~ WiFi + root password + telnet/FTP (implemented). RTSP auth (issue #6),
-   hostname, static IP: later.
+1. ~~Settings for v1~~ WiFi + root password + telnet/FTP + device name (implemented). RTSP auth
+   (issue #6), static IP: later.
 2. ~~Stop the stock main app right away or before flashing?~~ It never starts (§3.2 stubs).
 3. ~~Rebuild hostapd reproducibly in the repo~~ Done (§1.4).
 4. ~~Captive-portal DNS?~~ Implemented (§3.3); in T7 the owner's phone joined, used the page and
@@ -572,7 +580,7 @@ and a full `build_clean_app.sh` run gives the same per-file MD5 list as edd036d2
 `wsl -u root bash tools/setup_mode/test_setupd_local.sh CARD_DIR` runs the real ARM setupd and
 mksquashfs under qemu-arm `-cpu arm926` (ARMv6+ instructions would trap) and `setup.sh` under
 busybox ash, against this unit's stock dump as the "camera" (mtdblock files as MTD, its APP as
-`/usr`, its CONFIG shadow). flash_tool and reboot are fakes. **55/55 pass (2026-10-30)** (47 before the passwd and sound checks were added):
+`/usr`, its CONFIG shadow). flash_tool and reboot are fakes. **57/57 pass (2026-10-30)** (47 before the passwd and sound checks were added):
 
 - detect: untested kernel → backup only with the reason; install refused; `allow_untested`
   works; missing WiFi driver → backup only. Bad form input rejected (password mismatch, short PSK).
@@ -591,6 +599,13 @@ busybox ash, against this unit's stock dump as the "camera" (mtdblock files as M
 - passwd with root's hash inline (like this unit) → `root:x:`, other lines kept.
 - sounds (`AKS_PCM=FILE` captures the samples): written during a run, peak ≤ 0.2, exact
   durations, `AKS_SOUND=0` and the page toggle mute them, unknown names rejected.
+- device name: `IPC-<name>` written to `ak_setup.conf`, `_` and a leading `-` refused.
+
+**Hardware, last run (2026-10-30)**, the same one-reset flow (restore stock via ak_update, then setup)
+with the device name and the flash tick: the router resolves the camera as `IPC-hallway`, the
+hostname/prompt is `IPC-hallway`, udhcpc sends it; flash with `flashtick` playing: **0/1280
+retries**, 20 s as before; `/dev/mtd7` = `d05dfa86…` = the card's build. Then `ak_update/reset_password`
+(first time on hardware): `root password reset to admin` at 3.1 s, `passwd` kept `root:x`, renamed `.done`.
 
 Bugs the test found and fixed: the "nothing runs from /usr" preflight matched the literal
 `/usr` and SIGKILLed everything on the host (it now uses the APP mount path and never touches

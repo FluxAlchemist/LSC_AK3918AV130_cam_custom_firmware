@@ -52,6 +52,9 @@ details summary{cursor:pointer;font-weight:600}
 pre{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all;
 margin:10px 0 0;max-height:320px;overflow:auto}
 .hide{display:none}
+.pre{display:flex;align-items:stretch}
+.pre span{display:flex;align-items:center;padding:0 10px;border:1px solid var(--line);border-right:0;border-radius:8px 0 0 8px;background:var(--bar);color:var(--mut);font-weight:600}
+.pre input{border-radius:0 8px 8px 0}
 .top{display:flex;justify-content:space-between;align-items:center;gap:10px}
 button.sm{flex:none;font-size:13px;font-weight:600;padding:6px 10px}
 </style>
@@ -76,6 +79,9 @@ button.sm{flex:none;font-size:13px;font-weight:600;padding:6px 10px}
 <label for="psk">Home WiFi password</label>
 <input type="password" id="psk" name="psk" maxlength="63" autocapitalize="off" autocorrect="off" spellcheck="false">
 <p class="hint">8&ndash;63 characters. Leave empty for an open network.</p>
+<label for="hostname">Device name</label>
+<div class="pre"><span>IPC-</span><input type="text" id="hostname" name="hostname" maxlength="59" placeholder="frontdoor" pattern="[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+<p class="hint">What your router shows. Letters, digits and -. Empty: <b>IPCamera</b>.</p>
 <label class="check"><input type="checkbox" id="showpw"> Show passwords</label>
 <label for="rootpw">New camera password (user <b>root</b>)</label>
 <input type="password" id="rootpw" name="rootpw" maxlength="64" autocapitalize="off" autocorrect="off" spellcheck="false" required>
@@ -152,7 +158,8 @@ function render(){
   $("f").classList.toggle("hide",!s.can.install);
   $("bb").parentNode.classList.toggle("hide",!s.can.backup);
   $("formtitle").textContent=s.phase==="failed"?"Change settings and start over":"Settings";
-  if(show&&formShown!==true&&s.settings.set){$("ssid").value=s.settings.ssid}
+  if(show&&formShown!==true&&s.settings.set){$("ssid").value=s.settings.ssid;
+    $("hostname").value=(s.settings.hostname||"").replace(/^IPC-/,"")}
   formShown=show;
 
   var started=s.steps.some(function(x){return x.state!=="pending"})||s.phase==="restoring"||s.phase==="restored";

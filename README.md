@@ -36,6 +36,7 @@ This project completely removes the proprietary Tuya cloud agent (`anyka_ipc`) a
 - **1080p High-Quality Video:** Full 1920x1080 resolution at 15–25 FPS with calibrated ISP parameters (color correction matrix, white balance gains, noise reduction, and VBR+ rate control).
 - **Synchronized Audio:** Captures from on-board microphone via `/dev/pcmC0D0c` streamed over RTP (L16 / 8000 Hz) with RTCP Sender Reports for jitter-free playback in VLC and NVRs.
 - **IR-Cut & Night Mode:** Dual GPIO solenoid pulse control for daytime IR-cut filtration and night vision illumination.
+- **SD-Card Phone Setup (no UART, no Telnet):** a prepared MicroSD card turns a stock camera into its own WiFi access point with a setup page. The camera backs up its flash to the card, builds the firmware from its own drivers, flashes and verifies it, and joins your WiFi. See [SD-Card Setup Mode](docs/sd_card_ap_setup.md).
 - **Hardened MTD Flasher (`flash_tool`):** Chunked 4KB write/verify/retry flasher that avoids the SPI-NOR DMA corruption bugs common when writing flash over active network/camera drivers.
 - **Hardware Toolkit:** Includes an automated ESP32 U-Boot interceptor bridge and a high-performance Windows .NET 9 WinUI serial console.
 
@@ -141,6 +142,20 @@ sh /mnt/install_with_flash_tool.sh
 > ℹ️ **NOTE:** The software `reboot` command **does not work reliably** on this hardware platform.  
 > **Unplug and reconnect the USB-C power cable by hand** to power cycle the camera.
 
+### Alternative: SD-Card Setup From a Phone (stock cameras)
+A stock camera can also be installed with no UART or Telnet at all. The stock firmware has a
+factory access-point hook; a card made with `tools/setup_mode/make_card.sh` uses it to start its
+own WiFi (`LSC-Setup`) with a setup page. Enter your home WiFi, a new root password, Telnet/FTP
+and a device name; the camera then backs up all 8 partitions to `original_firmware/` (verified),
+builds the clean firmware from **its own** drivers (so it fits that hardware revision), flashes
+and verifies it, and restarts on your network. Soft tones and the status LED report progress.
+Details, safety checks and test results: [SD-Card Setup Mode](docs/sd_card_ap_setup.md),
+[tools/setup_mode/](tools/setup_mode/README.md).
+
+> ⚠️ So far tested on **one** unit. Cameras with a different kernel build get *backup only*
+> unless you opt in (`ak_setup/allow_untested`). There is no prebuilt card yet: build it from
+> source (WSL).
+
 ---
 
 ## RTSP Stream URLs
@@ -175,7 +190,8 @@ streams:
 │   ├── flash_partition_map_and_rootfs.md# Flash layout, stock boot traps, de-Tuyafication
 │   ├── firmware_building_and_flashing.md# Build guide & SPI-NOR DMA contention gotchas
 │   ├── camera_and_audio_pipeline.md     # ISP registers, div0 kernel fix, audio capture
-│   └── building_your_own_firmware.md    # WSL setup, dump/unsquash/patch/rebuild your own image
+│   ├── building_your_own_firmware.md    # WSL setup, dump/unsquash/patch/rebuild your own image
+│   └── sd_card_ap_setup.md              # SD-card phone setup: design, findings, test results
 ├── images/                              # Hardware photographs and diagrams
 ├── src/
 │   └── ak_rtsp/                         # Standalone C RTSP server & flash_tool source
@@ -192,6 +208,8 @@ streams:
 │       ├── flash_tool.c                 # Chunked verified MTD SPI-NOR flasher
 │       └── arm_atomics.S                # ARMv5TE legacy atomic stubs
 └── tools/
+    ├── clean_app/                       # Clean APP image: our init (main.sh), SD update hook, builder
+    ├── setup_mode/                      # SD-card phone setup: setupd, card scripts, builds, tests
     ├── flash_scripts/                   # Deployment and flash management scripts
     │   ├── install_with_flash_tool.sh   # Verified MTD flasher (works over Telnet)
     │   ├── pad_build.sh                 # SquashFS padding & timestamp naming script
@@ -296,6 +314,7 @@ dotnet run -c Release
 - [Camera ISP, Audio & Div0 Fix Architecture](docs/camera_and_audio_pipeline.md)
 - [Serial Console & Live Camera Tuning App Guide](docs/serial_console_and_camera_tuning.md)
 - [Building Your Own Firmware From Your Own Dump](docs/building_your_own_firmware.md)
+- [SD-Card Setup Mode (phone setup, no UART)](docs/sd_card_ap_setup.md)
 
 ---
 

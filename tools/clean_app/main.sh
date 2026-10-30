@@ -178,6 +178,13 @@ for i in 1 2 3; do
 done
 
 # --- 5. Network: WPA + DHCP, kept alive ---
+# Device name (ak_setup.conf hostname=, set on the setup page as IPC-<name>): sent
+# as the DHCP host name, which is what routers show, and used as the system
+# hostname. Checked again here: letters, digits and '-', 1-63, no '-' at either end.
+NAME=$(setup_opt hostname IPCamera)
+case $NAME in ""|-*|*-|*[!A-Za-z0-9-]*) log "bad hostname '$NAME', using IPCamera"; NAME=IPCamera ;; esac
+[ ${#NAME} -le 63 ] || NAME=IPCamera
+hostname $NAME
 # udhcpc retries on its own forever; the loop restarts wpa_supplicant or udhcpc
 # if either exits, and drives the LED (blink = no IP, on = connected).
 net_keepalive()
@@ -188,7 +195,7 @@ net_keepalive()
             wpa_supplicant -Dnl80211 -i wlan0 -c $WPA_CONF -B
         fi
         if ! pidof udhcpc > /dev/null; then
-            udhcpc -i wlan0 -x hostname:IPCamera > /dev/null 2>&1 &
+            udhcpc -i wlan0 -x hostname:$NAME > /dev/null 2>&1 &
         fi
         if ifconfig wlan0 2>/dev/null | grep -q 'inet addr'; then
             [ "$state" = up ] || { log "network up: $(ifconfig wlan0 | grep 'inet addr')"; led on; state=up; }

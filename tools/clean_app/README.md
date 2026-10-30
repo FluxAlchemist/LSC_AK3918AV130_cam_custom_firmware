@@ -23,5 +23,9 @@ unless the hw ini enables them), `local/isp_*.conf`, `local/_ht_hw_settings.ini`
 `wpa_supplicant`/`wpa_cli`/`iw*`, and the busybox links. Everything else is dropped (see the
 manifest).
 
-`/etc/config/ak_setup.conf` (optional, `key=value`): `telnet=0|1`, `ftp=0|1` (default 1).
-The root password is whatever `/etc/config/shadow` holds; nothing overwrites it.
+`/etc/config/ak_setup.conf` (optional, `key=value`): `telnet=0|1`, `ftp=0|1` (default 1),
+`hostname=NAME` (default `IPCamera`; letters, digits, `-`, up to 63): sent as the DHCP host name,
+which is what routers show, and set as the system hostname. The setup page writes `IPC-<name>`.
+The root password is whatever `/etc/config/shadow` holds; nothing overwrites it. (busybox login
+only reads shadow when root's field in `/etc/config/passwd` is `x`; the setup page and
+`ak_update/reset_password` make sure it is.)

@@ -87,7 +87,7 @@ done
 # commands main.sh runs: ROOTFS /bin,/sbin or image bin/sbin (busybox links;
 # -L because ../../bin/busybox only resolves on the camera)
 for c in insmod rmmod awk sed cut tail grep cat echo printf sleep xargs hwclock syslogd klogd \
-         ifconfig telnetd tcpsvd ftpd udhcpc wpa_supplicant pidof sh; do
+         ifconfig telnetd tcpsvd ftpd udhcpc wpa_supplicant pidof hostname sh; do
     [ -e "$ROOTFS/bin/$c" ] || [ -e "$ROOTFS/sbin/$c" ] || [ -L new/bin/$c ] || [ -L new/sbin/$c ] || [ -e new/bin/$c ] \
         || { echo "MISSING command: $c"; FAIL=1; }
 done
