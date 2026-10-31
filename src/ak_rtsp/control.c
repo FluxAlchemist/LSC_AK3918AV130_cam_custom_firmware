@@ -62,6 +62,22 @@ static int g_isp_contrast   = 0;
 static int g_isp_brightness = 0;
 static int g_isp_sharpness  = 0;
 
+/* NR strength per profile: isp.c owns the values (it applies them on every
+ * subfile load), these are just the names. */
+typedef struct { const char *name; int night, kind; } nr_key_t;
+static const nr_key_t k_nr_keys[] = {
+    { "isp.nr3d_day",   0, ISP_NR_3D }, { "isp.nr1_day",   0, ISP_NR_1 },
+    { "isp.nr3d_night", 1, ISP_NR_3D }, { "isp.nr1_night", 1, ISP_NR_1 },
+};
+#define NR_KEYS (int)(sizeof(k_nr_keys) / sizeof(k_nr_keys[0]))
+
+static const nr_key_t *nr_key(const char *name)
+{
+    for (int i = 0; i < NR_KEYS; i++)
+        if (!strcmp(name, k_nr_keys[i].name)) return &k_nr_keys[i];
+    return NULL;
+}
+
 /* Saved tuning (control_load_tuning): settings in the file, for LIST. */
 static int g_tune_saved;
 
@@ -170,6 +186,8 @@ static void do_list(int fd)
     reply(fd, "isp.contrast=%d",          g_isp_contrast);
     reply(fd, "isp.brightness=%d",        g_isp_brightness);
     reply(fd, "isp.sharpness=%d",         g_isp_sharpness);
+    for (int i = 0; i < NR_KEYS; i++)
+        reply(fd, "%s=%d", k_nr_keys[i].name, isp_get_nr(k_nr_keys[i].night, k_nr_keys[i].kind));
     reply(fd, "audio.mic_gain=%d",        audio_get_mic_gain());
     {
         talk_cfg_t tc; audio_talk_get_cfg(&tc);
@@ -210,6 +228,8 @@ static void do_get(int fd, const char *param)
     else if (!strcmp(param, "isp.contrast"))          reply(fd, "isp.contrast=%d", g_isp_contrast);
     else if (!strcmp(param, "isp.brightness"))        reply(fd, "isp.brightness=%d", g_isp_brightness);
     else if (!strcmp(param, "isp.sharpness"))         reply(fd, "isp.sharpness=%d", g_isp_sharpness);
+    else if (nr_key(param))                           reply(fd, "%s=%d", param,
+                                                            isp_get_nr(nr_key(param)->night, nr_key(param)->kind));
     else if (!strcmp(param, "audio.mic_gain"))        reply(fd, "audio.mic_gain=%d", audio_get_mic_gain());
     else if (!strncmp(param, "talk.", 5)) {
         talk_cfg_t tc; audio_talk_get_cfg(&tc);
@@ -301,6 +321,13 @@ static void do_set(int fd, const char *param, const char *value)
         if (isp_set_sharpness(v) != 0) { reply(fd, "ERR isp_set_sharpness failed"); return; }
         g_isp_sharpness = v;
         reply(fd, "OK isp.sharpness=%d", v);
+    } else if (nr_key(param)) {
+        const nr_key_t *k = nr_key(param);
+        int v = atoi(value);
+        if (v < 1 || v > ISP_NR_MAX) { reply(fd, "ERR %s range [1,%d]", param, ISP_NR_MAX); return; }
+        if (isp_set_nr(k->night, k->kind, v) != 0) { reply(fd, "ERR %s: NR re-send failed", param); return; }
+        reply(fd, "OK %s=%d%s", param, v, night_is_night() != k->night
+              ? (k->night ? " (applies at next night switch)" : " (applies at next day switch)") : "");
     } else if (!strcmp(param, "audio.mic_gain")) {
         int v = atoi(value);
         if (v < 0 || v > 7) { reply(fd, "ERR audio.mic_gain range [0,7]"); return; }
@@ -349,6 +376,7 @@ static const char *const k_tune_keys[] = {
     "ae.stable_range", "ae.hold_range", "ae.speed", "ae.exp_max", "ae.enabled",
     "night.mode", "night.trigger_hw_exp", "night.day_hw_exp", "night.confirm_samples",
     "night.lock_ms", "isp.saturation", "isp.contrast", "isp.brightness", "isp.sharpness",
+    "isp.nr3d_day", "isp.nr1_day", "isp.nr3d_night", "isp.nr1_night",
     "audio.mic_gain", "talk.gain", "talk.src", "talk.channels", "talk.periods", "talk.duplex",
 };
 #define TUNE_N (sizeof(k_tune_keys) / sizeof(k_tune_keys[0]))

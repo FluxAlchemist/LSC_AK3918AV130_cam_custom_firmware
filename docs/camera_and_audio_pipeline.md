@@ -61,6 +61,32 @@ already carries the full struct and is sent during pipeline init (day and night)
 ### 2.3 VENC Rate Control Optimization
 Initial builds suffered from macroblocking during rapid motion. Reverse-engineering `anyka_ipc` revealed that the stock firmware uses **VBR+** mode instead of standard AVBR. Enabling VBR+ with adjusted QP bounds provides crisp 1080p video with low bitrates.
 
+### 2.4 Noise Reduction Strength (`isp.nr3d_*`, `isp.nr1_*`)
+Sensor noise costs bitrate: every I-frame has to code it, and the P-frames spend bits on it that
+motion then lacks. Measured on unit 1 (I-frames over RTSP, interleaved A/B runs, 2026-10-31):
+
+- Each NR block in `sensor_isp.conf` (Bayer NR1, luma NR2, chroma UVNR, 3D-NR) holds a manual
+  entry plus 16 linkage entries, one per doubling of analog gain (1x, 2x, 4x, ...). An entry's
+  strength is its weight table `w[i] = round(1023 * exp(-256 * i^2 / calc_k))`, which the vendor
+  tool computed from `calc_k`. Changing `calc_k` alone does nothing: the table has to be
+  regenerated.
+- The day profile hands over to night at about 7x gain, so in daylight only the 1x-4x entries are
+  ever used. The vendor tuning keeps those weak and only turns NR up from 16x.
+- Scaling the 3D-NR spatial luma strength (`ynr_calc_k`) by 4: I-frames 13-20% smaller, P-frame
+  QP 1-3 lower, a picture closer to a clean low-gain reference, text still legible. By 16 it
+  smears text. Scaling Bayer NR1 saves more bits but softens text. NR2 changes little, UVNR
+  nothing. The temporal half of 3D-NR shows no effect at all, enabled or not (open question).
+
+`ak_rtsp` applies a multiplier per profile while it sends each subfile (startup and every
+day/night switch), so the setting survives the full ISP reload a switch does:
+`isp.nr3d_day` (default 4), `isp.nr1_day`, `isp.nr3d_night`, `isp.nr1_night` (default 1), range
+1-16, 1 = as shipped. The night profile already has a stronger 3D-NR at its low-gain entries and
+is not scaled by default. A change to the loaded profile is re-sent at once (modules 3 and 4
+only); a change to the other one applies at the next switch.
+
+Side finding: the value `ak_rtsp` logs as `hw_exp` in the AE lines (and that `night.c`'s
+`trigger_hw_exp`/`day_hw_exp` compare against) is the analog gain, 256 = 1x, not an exposure time.
+
 ---
 
 ## 3. Audio Subsystem (`audio.c`)

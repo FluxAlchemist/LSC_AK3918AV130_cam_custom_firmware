@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <math.h>
+#include <pthread.h>
 #include <sys/ioctl.h>
 
 #include "ak_rtsp.h"
@@ -135,7 +137,65 @@ static uint32_t g_conf_frame_rate[6];
 
 uint32_t isp_conf_fps(void) { return g_conf_frame_rate[0]; }
 
-static int isp_send_modules(FILE *f, const char *log_prefix)
+/* NR strength per profile (isp.nr3d_day/nr1_day, isp.nr3d_night/nr1_night;
+ * measured on unit 1 2026-10-31, see docs/camera_and_audio_pipeline.md 2.4).
+ * Every NR block is a mode u32, a manual entry and 16 linkage entries, one
+ * per doubling of analog gain; an entry's strength is its weight table
+ * w[i] = round(1023*exp(-256*i^2/k)), which the vendor tool computed from
+ * calc_k (changing k alone does nothing). The day subfile hands over to night
+ * at ~7x gain, so day only ever uses the 1x-4x entries, where the vendor NR
+ * is weak. Scaling calc_k by x (and regenerating w[]) on every entry: 3D-NR
+ * ynr x4 cut I-frames 13-20% and P QP by 1-3 at 1x-6x, fidelity up, text
+ * still legible; x16 smears text. NR1
+ * (Bayer) saves more bits but softens text, so it defaults off. Night
+ * defaults to as shipped: its ynr is already stronger at the low-gain
+ * entries, and a scaled night profile is untested. */
+static pthread_mutex_t g_profile_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_profile_night;              /* subfile of the last full load */
+static int g_nr[2][ISP_NR_KINDS] = {     /* [night][kind], 1 = as shipped */
+    { [ISP_NR_3D] = ISP_NR3D_DAY_DEFAULT,   [ISP_NR_1] = ISP_NR1_DAY_DEFAULT },
+    { [ISP_NR_3D] = ISP_NR3D_NIGHT_DEFAULT, [ISP_NR_1] = ISP_NR1_NIGHT_DEFAULT },
+};
+
+#define NR_ENTRIES   17
+#define NR1_ENT_SIZE 180   /* calc_g/r/b_k @6/8/10, w_r/g/b[17] @78/112/146 */
+#define TNR_ENT_SIZE 416   /* ynr_calc_k @304, ynr_w[17] @306 */
+
+/* All offsets are even and the block is malloc'd, so u16 access is aligned. */
+static void nr_scale_table(uint8_t *ent, int k_off, int w_off, int x)
+{
+    uint16_t *k = (uint16_t *)(ent + k_off), *w = (uint16_t *)(ent + w_off);
+    if (x <= 1 || *k == 0) return;
+    uint32_t nk = (uint32_t)*k * x;
+    if (nk > 65535) nk = 65535;
+    *k = nk;
+    int last0 = w[16] == 0;   /* some vendor tables end in 0: keep that */
+    for (int i = 0; i < 17; i++) {
+        int v = (int)(1023.0 * exp(-256.0 * i * i / nk) + 0.5);
+        w[i] = v < 1 ? 1 : v;
+    }
+    if (last0) w[16] = 0;
+}
+
+/* payload = block + 4 (past [id][size]); entries follow the mode u32. */
+static void nr_scale_block(int mod, uint8_t *payload, uint32_t len, const int *x)
+{
+    if (mod == 0x03 && x[ISP_NR_1] > 1 && len >= 4 + NR_ENTRIES * NR1_ENT_SIZE) {
+        for (int e = 0; e < NR_ENTRIES; e++) {
+            uint8_t *ent = payload + 4 + e * NR1_ENT_SIZE;
+            nr_scale_table(ent,  6, 112, x[ISP_NR_1]);  /* g */
+            nr_scale_table(ent,  8,  78, x[ISP_NR_1]);  /* r */
+            nr_scale_table(ent, 10, 146, x[ISP_NR_1]);  /* b */
+        }
+    } else if (mod == 0x04 && x[ISP_NR_3D] > 1 && len >= 4 + NR_ENTRIES * TNR_ENT_SIZE) {
+        for (int e = 0; e < NR_ENTRIES; e++)
+            nr_scale_table(payload + 4 + e * TNR_ENT_SIZE, 304, 306, x[ISP_NR_3D]);
+    }
+}
+
+/* night: which subfile this is (picks its NR factors). nr_only: send just
+ * modules 0x03/0x04, skipping the rest (the live isp_set_nr() path). */
+static int isp_send_modules_ex(FILE *f, const char *log_prefix, int night, int nr_only)
 {
     int ret = 0;
     int mod;
@@ -150,6 +210,11 @@ static int isp_send_modules(FILE *f, const char *log_prefix)
                     log_prefix, mod, hdr[0], hdr[1]);
             ret = -1; break;
         }
+        if (nr_only && mod != 0x03 && mod != 0x04) {
+            if (mod > 0x04) break;
+            if (fseek(f, hdr[1] - 4, SEEK_CUR) != 0) { ret = -1; break; }
+            continue;
+        }
         uint32_t block_size = hdr[1];
         uint8_t *block = malloc(block_size);
         if (!block) { perror("isp_send_modules: malloc"); ret = -1; break; }
@@ -159,6 +224,7 @@ static int isp_send_modules(FILE *f, const char *log_prefix)
             fprintf(stderr, "%s: short payload mod %d\n", log_prefix, mod);
             free(block); ret = -1; break;
         }
+        nr_scale_block(mod, block + 4, block_size - 4, g_nr[night]);
 
         struct isp_cmd_wrapper w;
         memset(&w, 0, sizeof(w));
@@ -210,6 +276,11 @@ static int isp_send_modules(FILE *f, const char *log_prefix)
     return (ret == 0) ? mod : -1;
 }
 
+static int isp_send_modules(FILE *f, const char *log_prefix, int night)
+{
+    return isp_send_modules_ex(f, log_prefix, night, 0);
+}
+
 int isp_pipeline_init(void)
 {
     FILE *f = fopen(SENSOR_ISP_CONF, "rb");
@@ -219,10 +290,14 @@ int isp_pipeline_init(void)
         perror("isp_pipeline: fseek"); fclose(f); return -1;
     }
 
-    int mods_sent = isp_send_modules(f, "isp_pipeline");
+    pthread_mutex_lock(&g_profile_lock);
+    int mods_sent = isp_send_modules(f, "isp_pipeline", 0);
+    if (mods_sent >= 0) g_profile_night = 0;
+    pthread_mutex_unlock(&g_profile_lock);
     fclose(f);
     if (mods_sent < 0) return -1;
-    printf("[ak_rtsp] ISP pipeline init OK (%d modules)\n", mods_sent);
+    printf("[ak_rtsp] ISP pipeline init OK (%d modules, nr3d x%d, nr1 x%d)\n",
+           mods_sent, g_nr[0][ISP_NR_3D], g_nr[0][ISP_NR_1]);
     return 0;
 }
 
@@ -274,41 +349,85 @@ static int isp_skip_subfile_data(FILE *f)
  * the day and night subfiles share the same sensor_id and there's no
  * evidence anyka_ipc reprograms sensor registers on a day/night switch,
  * only the ISP-side calibration. */
-int isp_pipeline_init_night(void)
+/* sensor_isp.conf positioned at the night subfile's first module, or NULL
+ * (logged) if it is missing or doesn't validate as version 7, mode 1. */
+static FILE *isp_open_night(const char *log_prefix, long *subfile_off)
 {
     FILE *f = fopen(SENSOR_ISP_CONF, "rb");
-    if (!f) { perror("isp_pipeline_night: fopen"); return -1; }
+    if (!f) { perror("isp_pipeline_night: fopen"); return NULL; }
 
     if (fseek(f, ISP_CONF_HEADER_SIZE, SEEK_SET) != 0) {
-        perror("isp_pipeline_night: fseek"); fclose(f); return -1;
+        perror("isp_pipeline_night: fseek"); fclose(f); return NULL;
     }
     if (isp_skip_subfile_data(f) != 0) {
-        fprintf(stderr, "isp_pipeline_night: failed walking past day subfile\n");
-        fclose(f); return -1;
+        fprintf(stderr, "%s: failed walking past day subfile\n", log_prefix);
+        fclose(f); return NULL;
     }
 
     long subfile2_off = ftell(f);
     uint8_t header[ISP_CONF_HEADER_SIZE];
     if (fread(header, 1, sizeof(header), f) != sizeof(header)) {
-        fprintf(stderr, "isp_pipeline_night: no second subfile in %s (mode=1/night not present)\n",
-                SENSOR_ISP_CONF);
-        fclose(f); return -1;
+        fprintf(stderr, "%s: no second subfile in %s (mode=1/night not present)\n",
+                log_prefix, SENSOR_ISP_CONF);
+        fclose(f); return NULL;
     }
     uint32_t main_version = *(uint32_t *)(header + 0);
     uint8_t  mode         = header[31];
     if (main_version != 7 || mode != 1) {
-        fprintf(stderr, "isp_pipeline_night: subfile at offset %ld has main_version=%u mode=%u, "
+        fprintf(stderr, "%s: subfile at offset %ld has main_version=%u mode=%u, "
                 "expected version=7 mode=1 — refusing to send unverified data\n",
-                subfile2_off, main_version, mode);
-        fclose(f); return -1;
+                log_prefix, subfile2_off, main_version, mode);
+        fclose(f); return NULL;
     }
+    if (subfile_off) *subfile_off = subfile2_off;
+    return f;
+}
 
-    int mods_sent = isp_send_modules(f, "isp_pipeline_night");
+int isp_pipeline_init_night(void)
+{
+    long subfile2_off;
+    FILE *f = isp_open_night("isp_pipeline_night", &subfile2_off);
+    if (!f) return -1;
+
+    pthread_mutex_lock(&g_profile_lock);
+    int mods_sent = isp_send_modules(f, "isp_pipeline_night", 1);
+    if (mods_sent >= 0) g_profile_night = 1;
+    pthread_mutex_unlock(&g_profile_lock);
     fclose(f);
     if (mods_sent < 0) return -1;
-    printf("[ak_rtsp] ISP NIGHT pipeline init OK (%d modules, subfile offset %ld)\n",
-           mods_sent, subfile2_off);
+    printf("[ak_rtsp] ISP NIGHT pipeline init OK (%d modules, subfile offset %ld, "
+           "nr3d x%d, nr1 x%d)\n", mods_sent, subfile2_off,
+           g_nr[1][ISP_NR_3D], g_nr[1][ISP_NR_1]);
     return 0;
+}
+
+int isp_get_nr(int night, int kind)
+{
+    return g_nr[night ? 1 : 0][kind == ISP_NR_1 ? ISP_NR_1 : ISP_NR_3D];
+}
+
+/* Store the factor and, if that profile is the one loaded, re-send its NR
+ * modules now; otherwise it applies at the next switch to that profile. */
+int isp_set_nr(int night, int kind, int x)
+{
+    if (x < 1 || x > ISP_NR_MAX || kind < 0 || kind >= ISP_NR_KINDS) return -1;
+    night = night ? 1 : 0;
+    pthread_mutex_lock(&g_profile_lock);
+    g_nr[night][kind] = x;
+    int ret = 0;
+    if (g_isp_fd >= 0 && g_profile_night == night) {
+        FILE *f;
+        if (night) {
+            f = isp_open_night("isp_nr", NULL);
+        } else {
+            f = fopen(SENSOR_ISP_CONF, "rb");
+            if (f && fseek(f, ISP_CONF_HEADER_SIZE, SEEK_SET) != 0) { fclose(f); f = NULL; }
+        }
+        if (!f || isp_send_modules_ex(f, "isp_nr", night, 1) < 0) ret = -1;
+        if (f) fclose(f);
+    }
+    pthread_mutex_unlock(&g_profile_lock);
+    return ret;
 }
 
 /* Re-apply AWB_EX (ISP_INNER_AWB_EX, 0x40044973) from sensor_isp.conf.

@@ -207,8 +207,9 @@ The clean image runs a small web interface on **port 80** (`http://<camera-ip>/`
 - **Status**: uptime, memory, load, WiFi signal, stream server state and CPU, RTSP clients, SD card.
 - **Live & image**: the live video with sound (press Start; Sound on/off, **Talk**, Screenshot,
   which saves a full-size PNG through the share sheet on a phone, and Fullscreen) next to the
-  tuning controls: auto exposure, brightness/contrast/saturation/sharpness, day/night
-  thresholds, mic and speaker gain (the same parameters as the PC tuning tab). Changes apply at
+  tuning controls: auto exposure, brightness/contrast/saturation/sharpness, noise reduction
+  (day and night, see [docs/camera_and_audio_pipeline.md](docs/camera_and_audio_pipeline.md) §2.4),
+  day/night thresholds, mic and speaker gain (the same parameters as the PC tuning tab). Changes apply at
   once; **Save on camera** keeps them across restarts (the settings that differ from the
   defaults go to `/etc/config/ak_rtsp_tune.conf`), **Reset to defaults** removes them.
   **Export/Import** stores the tuning values in a JSON file and sets them from one.

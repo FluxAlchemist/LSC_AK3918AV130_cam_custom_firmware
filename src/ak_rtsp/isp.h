@@ -70,3 +70,18 @@ int isp_set_sharpness(int value);
  * slider move computes its delta against the freshly-loaded calibration,
  * not a stale one captured before the reload. See isp.c for detail. */
 void isp_reset_picture_baselines(void);
+
+/* NR strength per profile (night = 0 day, 1 night), a calc_k multiplier
+ * (1 = as shipped, 1..16) with the weight tables regenerated. ISP_NR_3D =
+ * 3D-NR spatial luma (ynr), ISP_NR_1 = Bayer NR1. Applied on every load of
+ * that subfile, and re-sent live by isp_set_nr() when that subfile is the
+ * loaded one. See isp.c for the measurements behind the defaults.
+ * isp_set_nr: -1 = bad value or re-send failed (the value is kept). */
+enum { ISP_NR_3D, ISP_NR_1, ISP_NR_KINDS };
+#define ISP_NR3D_DAY_DEFAULT   4
+#define ISP_NR1_DAY_DEFAULT    1
+#define ISP_NR3D_NIGHT_DEFAULT 1
+#define ISP_NR1_NIGHT_DEFAULT  1
+#define ISP_NR_MAX             16
+int isp_set_nr(int night, int kind, int x);
+int isp_get_nr(int night, int kind);

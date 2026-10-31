@@ -131,6 +131,19 @@ try:
         buf += d_
     s.close()
     check("SAVE works on :8091 too", b"OK saved 1" in buf and conf_lines() == ["isp.sharpness=12"], (buf[-200:], conf_lines()))
+
+    cmd("RESET")
+    nr = {"isp.nr3d_day": "2", "isp.nr3d_night": "3", "isp.nr1_night": "5"}
+    for k, v in nr.items():
+        cmd(f"SET {k} {v}")
+    r = cmd("SET isp.nr1_day 17")
+    cmd("SAVE")
+    stop(); start()
+    d = listing()
+    check("NR per profile: range checked, saved, applied after a restart",
+          r.startswith("ERR") and sorted(conf_lines() or []) == sorted(f"{k}={v}" for k, v in nr.items())
+          and all(d.get(k) == v for k, v in nr.items()) and d.get("isp.nr1_day") == defaults["isp.nr1_day"],
+          (r, conf_lines(), d))
 finally:
     if proc:
         stop()
