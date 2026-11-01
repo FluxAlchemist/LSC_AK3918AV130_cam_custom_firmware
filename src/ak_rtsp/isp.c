@@ -149,9 +149,10 @@ uint32_t isp_conf_fps(void) { return g_conf_frame_rate[0]; }
  * still legible; x16 smears text. NR1
  * (Bayer) saves more bits but softens text, so it defaults off. Night
  * (unit 2 under IR at ~12x, 2026-11-01): the encoder is over budget there,
- * so cleaner input shows as lower QP, not smaller frames. 3D-NR x2 lowers
- * P QP by ~1 for +3% bitrate, fidelity +1.1 dB, blotchy grain gone; x4 adds
- * little more for +13%; x8 looks washed out; NR1 x4 looks over-processed. */
+ * so cleaner input shows as lower QP, not smaller frames. 3D-NR x4 lowers
+ * P QP by ~3 for +13% bitrate, fidelity +1.3 dB, blotchy grain gone, no
+ * visible detail loss up to x8 (which adds nothing more). Most of the night
+ * noise remains at any setting: frame-to-frame noise is unchanged. */
 static pthread_mutex_t g_profile_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_profile_night;              /* subfile of the last full load */
 static int g_nr[2][ISP_NR_KINDS] = {     /* [night][kind], 1 = as shipped */

@@ -80,7 +80,7 @@ void isp_reset_picture_baselines(void);
 enum { ISP_NR_3D, ISP_NR_1, ISP_NR_KINDS };
 #define ISP_NR3D_DAY_DEFAULT   4
 #define ISP_NR1_DAY_DEFAULT    1
-#define ISP_NR3D_NIGHT_DEFAULT 2
+#define ISP_NR3D_NIGHT_DEFAULT 4
 #define ISP_NR1_NIGHT_DEFAULT  1
 #define ISP_NR_MAX             16
 int isp_set_nr(int night, int kind, int x);

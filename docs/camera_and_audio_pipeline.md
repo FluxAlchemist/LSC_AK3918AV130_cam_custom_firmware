@@ -79,11 +79,12 @@ motion then lacks. Measured on unit 1 (I-frames over RTSP, interleaved A/B runs,
 
 `ak_rtsp` applies a multiplier per profile while it sends each subfile (startup and every
 day/night switch), so the setting survives the full ISP reload a switch does:
-`isp.nr3d_day` (default 4), `isp.nr3d_night` (default 2), `isp.nr1_day`, `isp.nr1_night`
-(default 1), range 1-16, 1 = as shipped. At night (IR, about 12x gain) the encoder is already over
-its bitrate budget, so a cleaner picture shows as lower QP rather than smaller frames: 3D-NR x2
-lowers P-frame QP by about 1 for 3% more bitrate and removes the blotchy grain, x4 adds little
-for 13% more, x8 looks washed out, and Bayer NR1 x4 looks over-processed (unit 2, 2026-11-01).
+`isp.nr3d_day` and `isp.nr3d_night` (default 4), `isp.nr1_day`, `isp.nr1_night` (default 1),
+range 1-16, 1 = as shipped. At night (IR, about 12x gain) the encoder is already over its bitrate
+budget, so a cleaner picture shows as lower QP rather than smaller frames: 3D-NR x4 lowers P-frame
+QP by about 3 for 13% more bitrate and removes the blotchy grain without visible detail loss; x8
+looks the same, and Bayer NR1 adds little (unit 2, 2026-11-01). Most of the night grain remains
+at every setting: frame-to-frame noise does not change.
 A change to the loaded profile is re-sent at once (modules 3 and 4 only); a change to the other
 one applies at the next switch.
 
