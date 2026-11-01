@@ -79,10 +79,13 @@ motion then lacks. Measured on unit 1 (I-frames over RTSP, interleaved A/B runs,
 
 `ak_rtsp` applies a multiplier per profile while it sends each subfile (startup and every
 day/night switch), so the setting survives the full ISP reload a switch does:
-`isp.nr3d_day` (default 4), `isp.nr1_day`, `isp.nr3d_night`, `isp.nr1_night` (default 1), range
-1-16, 1 = as shipped. The night profile already has a stronger 3D-NR at its low-gain entries and
-is not scaled by default. A change to the loaded profile is re-sent at once (modules 3 and 4
-only); a change to the other one applies at the next switch.
+`isp.nr3d_day` (default 4), `isp.nr3d_night` (default 2), `isp.nr1_day`, `isp.nr1_night`
+(default 1), range 1-16, 1 = as shipped. At night (IR, about 12x gain) the encoder is already over
+its bitrate budget, so a cleaner picture shows as lower QP rather than smaller frames: 3D-NR x2
+lowers P-frame QP by about 1 for 3% more bitrate and removes the blotchy grain, x4 adds little
+for 13% more, x8 looks washed out, and Bayer NR1 x4 looks over-processed (unit 2, 2026-11-01).
+A change to the loaded profile is re-sent at once (modules 3 and 4 only); a change to the other
+one applies at the next switch.
 
 Side finding: the value `ak_rtsp` logs as `hw_exp` in the AE lines (and that `night.c`'s
 `trigger_hw_exp`/`day_hw_exp` compare against) is the analog gain, 256 = 1x, not an exposure time.
