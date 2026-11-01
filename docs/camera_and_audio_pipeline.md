@@ -61,7 +61,7 @@ already carries the full struct and is sent during pipeline init (day and night)
 ### 2.3 VENC Rate Control Optimization
 Initial builds suffered from macroblocking during rapid motion. Reverse-engineering `anyka_ipc` revealed that the stock firmware uses **VBR+** mode instead of standard AVBR. Enabling VBR+ with adjusted QP bounds provides crisp 1080p video with low bitrates.
 
-### 2.4 Noise Reduction Strength (`isp.nr3d_*`, `isp.nr1_*`)
+### 2.4 Noise Reduction Strength (`isp.nr3d_*`, `isp.nr1_*`, `isp.nr3d_keep_*`)
 Sensor noise costs bitrate: every I-frame has to code it, and the P-frames spend bits on it that
 motion then lacks. Measured on unit 1 (I-frames over RTSP, interleaved A/B runs, 2026-10-31):
 
@@ -75,7 +75,11 @@ motion then lacks. Measured on unit 1 (I-frames over RTSP, interleaved A/B runs,
 - Scaling the 3D-NR spatial luma strength (`ynr_calc_k`) by 4: I-frames 13-20% smaller, P-frame
   QP 1-3 lower, a picture closer to a clean low-gain reference, text still legible. By 16 it
   smears text. Scaling Bayer NR1 saves more bits but softens text. NR2 changes little, UVNR
-  nothing. The temporal half of 3D-NR shows no effect at all, enabled or not (open question).
+  nothing. The temporal half of 3D-NR shows no effect at all, day or night, off or maxed (open
+  question).
+- The 3D-NR field `ynr_k` (0-15) is how much of the unfiltered picture is mixed back into the
+  filtered one: higher is noisier, not stronger. The vendor night profile uses 2 below 16x gain,
+  the day profile 10, 10 and 8 at 1x-4x, which is why the day NR is so weak.
 
 `ak_rtsp` applies a multiplier per profile while it sends each subfile (startup and every
 day/night switch), so the setting survives the full ISP reload a switch does:
@@ -83,8 +87,13 @@ day/night switch), so the setting survives the full ISP reload a switch does:
 range 1-16, 1 = as shipped. At night (IR, about 12x gain) the encoder is already over its bitrate
 budget, so a cleaner picture shows as lower QP rather than smaller frames: 3D-NR x4 lowers P-frame
 QP by about 3 for 13% more bitrate and removes the blotchy grain without visible detail loss; x8
-looks the same, and Bayer NR1 adds little (unit 2, 2026-11-01). Most of the night grain remains
-at every setting: frame-to-frame noise does not change.
+looks the same, and Bayer NR1 adds little (unit 2, 2026-11-01).
+
+`isp.nr3d_keep_day` and `isp.nr3d_keep_night` replace `ynr_k` in every entry of that profile
+(0-15, -1 = as shipped). Night defaults to 0: with x4 it cuts frame-to-frame noise by 21% and
+P-frame QP from 36 to 30 at the same bitrate, makes flat areas almost as clean as a 40-frame
+average (+5.5 dB) and keeps texture fidelity (+0.5 dB), with slightly softer edges. With x2 or x8
+instead of x4 it loses texture. Day stays as shipped (-1) until it has been measured in daylight.
 A change to the loaded profile is re-sent at once (modules 3 and 4 only); a change to the other
 one applies at the next switch.
 

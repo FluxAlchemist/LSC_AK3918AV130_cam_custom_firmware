@@ -68,6 +68,7 @@ typedef struct { const char *name; int night, kind; } nr_key_t;
 static const nr_key_t k_nr_keys[] = {
     { "isp.nr3d_day",   0, ISP_NR_3D }, { "isp.nr1_day",   0, ISP_NR_1 },
     { "isp.nr3d_night", 1, ISP_NR_3D }, { "isp.nr1_night", 1, ISP_NR_1 },
+    { "isp.nr3d_keep_day", 0, ISP_NR_KEEP }, { "isp.nr3d_keep_night", 1, ISP_NR_KEEP },
 };
 #define NR_KEYS (int)(sizeof(k_nr_keys) / sizeof(k_nr_keys[0]))
 
@@ -323,8 +324,9 @@ static void do_set(int fd, const char *param, const char *value)
         reply(fd, "OK isp.sharpness=%d", v);
     } else if (nr_key(param)) {
         const nr_key_t *k = nr_key(param);
-        int v = atoi(value);
-        if (v < 1 || v > ISP_NR_MAX) { reply(fd, "ERR %s range [1,%d]", param, ISP_NR_MAX); return; }
+        int v = atoi(value), lo, hi;
+        isp_nr_range(k->kind, &lo, &hi);
+        if (v < lo || v > hi) { reply(fd, "ERR %s range [%d,%d]", param, lo, hi); return; }
         if (isp_set_nr(k->night, k->kind, v) != 0) { reply(fd, "ERR %s: NR re-send failed", param); return; }
         reply(fd, "OK %s=%d%s", param, v, night_is_night() != k->night
               ? (k->night ? " (applies at next night switch)" : " (applies at next day switch)") : "");
@@ -377,7 +379,7 @@ static const char *const k_tune_keys[] = {
     "night.mode", "night.trigger_hw_exp", "night.day_hw_exp", "night.confirm_samples",
     "night.lock_ms", "isp.saturation", "isp.contrast", "isp.brightness", "isp.sharpness",
     "isp.nr3d_day", "isp.nr1_day", "isp.nr3d_night", "isp.nr1_night",
-    "audio.mic_gain", "talk.gain", "talk.src", "talk.channels", "talk.periods", "talk.duplex",
+    "isp.nr3d_keep_day", "isp.nr3d_keep_night", "audio.mic_gain", "talk.gain", "talk.src", "talk.channels", "talk.periods", "talk.duplex",
 };
 #define TUNE_N (sizeof(k_tune_keys) / sizeof(k_tune_keys[0]))
 static char        g_tune_default[TUNE_N][32];

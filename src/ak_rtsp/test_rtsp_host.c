@@ -122,7 +122,8 @@ int  isp_set_saturation(int v) { (void)v; return 0; }
 int  isp_set_contrast(int v) { (void)v; return 0; }
 int  isp_set_brightness(int v) { (void)v; return 0; }
 int  isp_set_sharpness(int v) { (void)v; return 0; }
-static int g_nr[2][2] = { { 4, 1 }, { 4, 1 } };
+static int g_nr[2][3] = { { 4, 1, -1 }, { 4, 1, 0 } };
+void isp_nr_range(int kind, int *lo, int *hi) { *lo = kind == 2 ? -1 : 1; *hi = kind == 2 ? 15 : 16; }
 int  isp_set_nr(int night, int kind, int x) { g_nr[night][kind] = x; return 0; }
 int  isp_get_nr(int night, int kind) { return g_nr[night][kind]; }
 static int g_mic = 2;

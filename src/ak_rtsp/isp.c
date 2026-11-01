@@ -151,18 +151,26 @@ uint32_t isp_conf_fps(void) { return g_conf_frame_rate[0]; }
  * (unit 2 under IR at ~12x, 2026-11-01): the encoder is over budget there,
  * so cleaner input shows as lower QP, not smaller frames. 3D-NR x4 lowers
  * P QP by ~3 for +13% bitrate, fidelity +1.3 dB, blotchy grain gone, no
- * visible detail loss up to x8 (which adds nothing more). Most of the night
- * noise remains at any setting: frame-to-frame noise is unchanged. */
+ * visible detail loss up to x8 (which adds nothing more), but most of the
+ * grain stays: what limits it is ynr_k, the share of the unfiltered picture
+ * mixed back (higher = noisier). Night ships 2 below 16x, day 10/10/8 at
+ * 1x-4x. Night ynr_k 0 with x4: frame-to-frame noise -21%, P QP 36 -> 30 at
+ * the same bitrate, fidelity flat +5.5 dB, texture +0.5 dB; edges a little
+ * softer. x2 or x8 with ynr_k 0 lose texture. Day ynr_k is untested, so it
+ * stays as shipped. The temporal half of 3D-NR changes nothing, day or
+ * night, enabled or maxed. */
 static pthread_mutex_t g_profile_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_profile_night;              /* subfile of the last full load */
-static int g_nr[2][ISP_NR_KINDS] = {     /* [night][kind], 1 = as shipped */
-    { [ISP_NR_3D] = ISP_NR3D_DAY_DEFAULT,   [ISP_NR_1] = ISP_NR1_DAY_DEFAULT },
-    { [ISP_NR_3D] = ISP_NR3D_NIGHT_DEFAULT, [ISP_NR_1] = ISP_NR1_NIGHT_DEFAULT },
+static int g_nr[2][ISP_NR_KINDS] = {     /* [night][kind], 1 / -1 = as shipped */
+    { [ISP_NR_3D] = ISP_NR3D_DAY_DEFAULT,   [ISP_NR_1] = ISP_NR1_DAY_DEFAULT,
+      [ISP_NR_KEEP] = ISP_NRKEEP_DAY_DEFAULT },
+    { [ISP_NR_3D] = ISP_NR3D_NIGHT_DEFAULT, [ISP_NR_1] = ISP_NR1_NIGHT_DEFAULT,
+      [ISP_NR_KEEP] = ISP_NRKEEP_NIGHT_DEFAULT },
 };
 
 #define NR_ENTRIES   17
 #define NR1_ENT_SIZE 180   /* calc_g/r/b_k @6/8/10, w_r/g/b[17] @78/112/146 */
-#define TNR_ENT_SIZE 416   /* ynr_calc_k @304, ynr_w[17] @306 */
+#define TNR_ENT_SIZE 416   /* ynr_k @302, ynr_calc_k @304, ynr_w[17] @306 */
 
 /* All offsets are even and the block is malloc'd, so u16 access is aligned. */
 static void nr_scale_table(uint8_t *ent, int k_off, int w_off, int x)
@@ -190,9 +198,12 @@ static void nr_scale_block(int mod, uint8_t *payload, uint32_t len, const int *x
             nr_scale_table(ent,  8,  78, x[ISP_NR_1]);  /* r */
             nr_scale_table(ent, 10, 146, x[ISP_NR_1]);  /* b */
         }
-    } else if (mod == 0x04 && x[ISP_NR_3D] > 1 && len >= 4 + NR_ENTRIES * TNR_ENT_SIZE) {
-        for (int e = 0; e < NR_ENTRIES; e++)
-            nr_scale_table(payload + 4 + e * TNR_ENT_SIZE, 304, 306, x[ISP_NR_3D]);
+    } else if (mod == 0x04 && len >= 4 + NR_ENTRIES * TNR_ENT_SIZE) {
+        for (int e = 0; e < NR_ENTRIES; e++) {
+            uint8_t *ent = payload + 4 + e * TNR_ENT_SIZE;
+            nr_scale_table(ent, 304, 306, x[ISP_NR_3D]);
+            if (x[ISP_NR_KEEP] >= 0) *(uint16_t *)(ent + 302) = x[ISP_NR_KEEP];
+        }
     }
 }
 
@@ -299,8 +310,8 @@ int isp_pipeline_init(void)
     pthread_mutex_unlock(&g_profile_lock);
     fclose(f);
     if (mods_sent < 0) return -1;
-    printf("[ak_rtsp] ISP pipeline init OK (%d modules, nr3d x%d, nr1 x%d)\n",
-           mods_sent, g_nr[0][ISP_NR_3D], g_nr[0][ISP_NR_1]);
+    printf("[ak_rtsp] ISP pipeline init OK (%d modules, nr3d x%d keep %d, nr1 x%d)\n",
+           mods_sent, g_nr[0][ISP_NR_3D], g_nr[0][ISP_NR_KEEP], g_nr[0][ISP_NR_1]);
     return 0;
 }
 
@@ -399,21 +410,31 @@ int isp_pipeline_init_night(void)
     fclose(f);
     if (mods_sent < 0) return -1;
     printf("[ak_rtsp] ISP NIGHT pipeline init OK (%d modules, subfile offset %ld, "
-           "nr3d x%d, nr1 x%d)\n", mods_sent, subfile2_off,
-           g_nr[1][ISP_NR_3D], g_nr[1][ISP_NR_1]);
+           "nr3d x%d keep %d, nr1 x%d)\n", mods_sent, subfile2_off,
+           g_nr[1][ISP_NR_3D], g_nr[1][ISP_NR_KEEP], g_nr[1][ISP_NR_1]);
     return 0;
+}
+
+void isp_nr_range(int kind, int *lo, int *hi)
+{
+    *lo = kind == ISP_NR_KEEP ? -1 : 1;
+    *hi = kind == ISP_NR_KEEP ? ISP_NRKEEP_MAX : ISP_NR_MAX;
 }
 
 int isp_get_nr(int night, int kind)
 {
-    return g_nr[night ? 1 : 0][kind == ISP_NR_1 ? ISP_NR_1 : ISP_NR_3D];
+    if (kind < 0 || kind >= ISP_NR_KINDS) kind = ISP_NR_3D;
+    return g_nr[night ? 1 : 0][kind];
 }
 
 /* Store the factor and, if that profile is the one loaded, re-send its NR
  * modules now; otherwise it applies at the next switch to that profile. */
 int isp_set_nr(int night, int kind, int x)
 {
-    if (x < 1 || x > ISP_NR_MAX || kind < 0 || kind >= ISP_NR_KINDS) return -1;
+    int lo, hi;
+    if (kind < 0 || kind >= ISP_NR_KINDS) return -1;
+    isp_nr_range(kind, &lo, &hi);
+    if (x < lo || x > hi) return -1;
     night = night ? 1 : 0;
     pthread_mutex_lock(&g_profile_lock);
     g_nr[night][kind] = x;

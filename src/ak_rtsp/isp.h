@@ -76,12 +76,19 @@ void isp_reset_picture_baselines(void);
  * 3D-NR spatial luma (ynr), ISP_NR_1 = Bayer NR1. Applied on every load of
  * that subfile, and re-sent live by isp_set_nr() when that subfile is the
  * loaded one. See isp.c for the measurements behind the defaults.
+ * ISP_NR_KEEP is not a multiplier: it replaces the 3D-NR ynr_k of every
+ * entry (how much of the unfiltered picture is mixed back, 0..15; -1 = as
+ * shipped). isp_nr_range() gives each kind's valid values.
  * isp_set_nr: -1 = bad value or re-send failed (the value is kept). */
-enum { ISP_NR_3D, ISP_NR_1, ISP_NR_KINDS };
-#define ISP_NR3D_DAY_DEFAULT   4
-#define ISP_NR1_DAY_DEFAULT    1
-#define ISP_NR3D_NIGHT_DEFAULT 4
-#define ISP_NR1_NIGHT_DEFAULT  1
-#define ISP_NR_MAX             16
+enum { ISP_NR_3D, ISP_NR_1, ISP_NR_KEEP, ISP_NR_KINDS };
+#define ISP_NR3D_DAY_DEFAULT    4
+#define ISP_NR1_DAY_DEFAULT     1
+#define ISP_NRKEEP_DAY_DEFAULT  (-1)
+#define ISP_NR3D_NIGHT_DEFAULT  4
+#define ISP_NR1_NIGHT_DEFAULT   1
+#define ISP_NRKEEP_NIGHT_DEFAULT 0
+#define ISP_NR_MAX              16
+#define ISP_NRKEEP_MAX          15
+void isp_nr_range(int kind, int *lo, int *hi);
 int isp_set_nr(int night, int kind, int x);
 int isp_get_nr(int night, int kind);

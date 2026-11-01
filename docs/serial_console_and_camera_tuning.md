@@ -29,8 +29,10 @@ The repository includes a dedicated Windows desktop application located in `tool
   - `night.trigger_hw_exp` / `night.day_hw_exp` (Day ↔ Night switching thresholds)
   - `night.lock_ms` (Anti-flap hysteresis lock duration)
   - `isp.nr3d_day` / `isp.nr1_day` / `isp.nr3d_night` / `isp.nr1_night` (noise reduction
-    strength per profile, 1-16, 1 = as shipped; protocol and web page only, no sliders in this
-    app yet — see [camera_and_audio_pipeline.md](camera_and_audio_pipeline.md) §2.4)
+    strength per profile, 1-16, 1 = as shipped) and `isp.nr3d_keep_day` /
+    `isp.nr3d_keep_night` (how much unfiltered picture 3D-NR mixes back, 0-15, -1 = as shipped);
+    protocol and web page only, no sliders in this app yet — see
+    [camera_and_audio_pipeline.md](camera_and_audio_pipeline.md) §2.4
   - `audio.mic_gain` (Microphone gain 0–7) and `talk.gain` / `talk.src` / `talk.channels` /
     `talk.periods` / `talk.duplex` (speaker talkback; protocol-only, no sliders yet — use
     `SET` from any TCP client, e.g. `nc <camera-ip> 8091`)
