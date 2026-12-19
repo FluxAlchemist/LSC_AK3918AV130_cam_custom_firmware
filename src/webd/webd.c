@@ -25,6 +25,10 @@
  *
  * `webd tls` is the HTTPS front on :443 (tls.c): TLS in, plain HTTP to this
  * process on 127.0.0.1:80. Connections are kept alive between requests.
+ * Plain HTTP from anywhere but loopback is redirected (307) to the same URL on
+ * https:// while the front is listening; when it isn't (no certificate, crashed),
+ * :80 serves everything itself, so the camera can't lock you out. The session
+ * cookie is Secure when the login came through the front.
  *
  * Everything but / and /api/login needs the session cookie; POSTs also need the
  * "X-Webd: 1" header (a page on another site can't send it without a CORS
@@ -39,6 +43,7 @@
  * passwd. They take effect after a restart.
  *
  * Environment (tests): WEBD_PORT=80 WEBD_ETC=/etc/config WEBD_CTL=/tmp/ak_rtsp.sock
+ *   WEBD_TLS_PORT=443 (where the redirect points; same variable as webd tls)
  *   WEBD_REBOOT=command (default: reboot -f, then stop the watchdog feeder)
  */
 #define _GNU_SOURCE
@@ -778,7 +783,7 @@ static void do_reboot(void)
 #define MAXBODY 4096
 #define REQ_SECS 15
 #define IDLE_SECS 10
-struct conn { int fd; char in[8192]; int inlen; struct buf out; size_t off; double t0; int idle, close; };
+struct conn { int fd; char in[8192]; int inlen; struct buf out; size_t off; double t0; int idle, close, lo; };
 static struct conn conns[MAXC];
 
 static void respond(struct conn *c, const char *status, const char *ctype, const char *extra,
@@ -936,8 +941,59 @@ static void api_live(struct conn *c, const char *req)
     c->fd = -1;
 }
 
+/* ---------------------------------------------------------- HTTP -> HTTPS */
+
+static int tls_port;
+
+/* Is the HTTPS front (webd tls, IPv4) listening? */
+static int tls_listening(void)
+{
+    FILE *f = fopen("/proc/net/tcp", "r");
+    if (!f) return 0;
+    char line[256];
+    int found = 0;
+    while (!found && fgets(line, sizeof line, f)) {
+        unsigned lport, st;
+        if (sscanf(line, " %*d: %*x:%x %*x:%*x %x", &lport, &st) == 2 && (int)lport == tls_port && st == 0x0A) found = 1;
+    }
+    fclose(f);
+    return found;
+}
+
+/* A plain-HTTP request from the network: answer with a redirect to the same
+ * URL on https (returns 1), or 0 to serve it here (front not running). */
+static int redirect_https(struct conn *c, const char *req)
+{
+    if (c->lo || !tls_listening()) return 0;
+    char target[1024] = "", host[256] = "";
+    if (sscanf(req, "%*7s %1023s", target) != 1 || target[0] != '/') strcpy(target, "/");
+    if (header(req, "Host", host, sizeof host)) {
+        char *e = host[0] == '[' ? strchr(host, ']') : NULL;   /* [v6]:port */
+        e = e ? strchr(e, ':') : strchr(host, ':');
+        if (e) *e = 0;
+        for (char *h = host; *h; h++)
+            if (!isalnum((unsigned char)*h) && !strchr(".-[]:", *h)) { host[0] = 0; break; }
+    }
+    if (!host[0]) {                      /* no usable Host: the address it reached us on */
+        struct sockaddr_in a;
+        socklen_t al = sizeof a;
+        if (getsockname(c->fd, (struct sockaddr *)&a, &al) < 0 || !inet_ntop(AF_INET, &a.sin_addr, host, sizeof host))
+            return 0;
+    }
+    char port[8] = "";
+    if (tls_port != 443) snprintf(port, sizeof port, ":%d", tls_port);
+    struct buf b = { 0 };
+    buf_printf(&b, "Location: https://%s%s", host, port);
+    buf_add(&b, target, strlen(target));
+    buf_add(&b, "\r\n", 2);
+    respond(c, "307 Temporary Redirect", "text/plain", b.p, "use https\n", 10);
+    free(b.p);
+    return 1;
+}
+
 static void http_handle(struct conn *c, char *req, char *body)
 {
+    if (redirect_https(c, req)) return;
     char method[8] = "", path[256] = "";
     sscanf(req, "%7s %255s", method, path);
     char *q = strchr(path, '?');
@@ -969,7 +1025,8 @@ static void http_handle(struct conn *c, char *req, char *body)
         }
         fail_streak = 0;
         char cookie[128];
-        snprintf(cookie, sizeof cookie, "Set-Cookie: webd=%s; Path=/; HttpOnly; SameSite=Strict\r\n", session_new());
+        snprintf(cookie, sizeof cookie, "Set-Cookie: webd=%s; Path=/; HttpOnly; SameSite=Strict%s\r\n",
+                 session_new(), c->lo ? "; Secure" : "");
         respond(c, "200 OK", "application/json", cookie, "{\"ok\":1}", 8);
         return;
     }
@@ -1085,6 +1142,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "tls")) return tls_main(ETC);   /* HTTPS front, tls.c */
     CTL = env("WEBD_CTL", "/tmp/ak_rtsp.sock");
     int port = atoi(env("WEBD_PORT", "80"));
+    tls_port = atoi(env("WEBD_TLS_PORT", "443"));
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);           /* reboot and live-view children reap themselves */
     if (chdir("/") < 0) {}
@@ -1113,14 +1171,20 @@ int main(int argc, char **argv)
         double now = uptime();
         if (r > 0) {
             if (pf[0].revents & POLLIN) {
-                int fd = accept4(hs, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                struct sockaddr_in pa;
+                socklen_t pl = sizeof pa;
+                int fd = accept4(hs, (struct sockaddr *)&pa, &pl, SOCK_NONBLOCK | SOCK_CLOEXEC);
                 if (fd >= 0) {
                     int k, old = -1;
                     for (k = 0; k < MAXC && conns[k].fd >= 0; k++)
                         if (conns[k].idle && (old < 0 || conns[k].t0 < conns[old].t0)) old = k;
                     if (k == MAXC && old >= 0) { conn_close(&conns[old]); k = old; }
                     if (k == MAXC) close(fd);
-                    else { memset(&conns[k], 0, sizeof conns[k]); conns[k].fd = fd; conns[k].t0 = now; }
+                    else {
+                        memset(&conns[k], 0, sizeof conns[k]);
+                        conns[k].fd = fd; conns[k].t0 = now;
+                        conns[k].lo = (ntohl(pa.sin_addr.s_addr) >> 24) == 127;   /* the HTTPS front (or a local tool) */
+                    }
                 }
             }
             for (int j = 1; j < np; j++) {

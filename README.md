@@ -201,8 +201,8 @@ streams:
 
 ## Web Interface
 
-The clean image runs a small web interface on **port 80** (`http://<camera-ip>/`) and **443**
-(`https://<camera-ip>/`). Log in with the camera's root password (the one Telnet/FTP use). Tabs:
+The clean image runs a small web interface on **port 443** (`https://<camera-ip>/`); plain
+`http://<camera-ip>/` on port 80 redirects there. Log in with the camera's root password (the one Telnet/FTP use). Tabs:
 
 - **Status**: uptime, memory, load, WiFi signal, stream server state and CPU, RTSP clients, SD card.
 - **Live & image**: the live video with sound (press Start; Sound on/off, **Talk**, Screenshot,
@@ -233,11 +233,14 @@ camera's mic is muted (`talk.duplex=0`), so the sound you receive pauses.
 
 HTTPS is `webd tls`: a TLS front (BearSSL; TLS 1.2, ChaCha20-Poly1305 preferred) that hands
 every connection to `webd` on :80, ~65 ms per handshake on unit 1; connections are kept alive.
+Plain HTTP from the network gets a 307 redirect to the same URL on `https://`, as long as the
+TLS front is listening; if it isn't (say it failed to make a certificate), :80 serves the
+interface itself so you can't be locked out. Logins through HTTPS get a `Secure` session cookie.
 
 `webd` (`src/webd/`) runs at `nice 10`, so it can't take CPU from the stream: on unit 1, 53
 requests/s for 28 s left the stream at its normal rate. It talks to `ak_rtsp` over a local
 socket (`/tmp/ak_rtsp.sock`), not the :8091 port, so the PC tuning app keeps working next to
-it. Sessions are a random cookie (HttpOnly, SameSite=Strict, 1 h idle); wrong passwords lock
+it. Sessions are a random cookie (HttpOnly, SameSite=Strict, Secure over HTTPS, 1 h idle); wrong passwords lock
 logins for 1 s, 30 s after 5 in a row. Use it on your own network.
 `web=0` in `/etc/config/ak_setup.conf` turns it off.
 

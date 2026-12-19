@@ -85,7 +85,7 @@ def ctl_server():
 threading.Thread(target=ctl_server, daemon=True).start()
 time.sleep(0.2)
 
-env = dict(os.environ, WEBD_PORT=str(PORT), WEBD_ETC=ETC, WEBD_CTL=SOCK,
+env = dict(os.environ, WEBD_PORT=str(PORT), WEBD_TLS_PORT=str(PORT + 363), WEBD_ETC=ETC, WEBD_CTL=SOCK,
            WEBD_REBOOT="touch %s/rebooted" % D)
 errlog = open(os.path.join(D, "webd.err"), "w")
 proc = subprocess.Popen([BIN], env=env, stderr=errlog)
@@ -311,10 +311,51 @@ try:
     import ssl
     TPORT = PORT + 363
     tenv = dict(env, WEBD_TLS_PORT=str(TPORT), WEBD_TLS_WAIT="0")
+    # plain HTTP from the network (not loopback, where the front connects from)
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        u.connect(("192.0.2.1", 9))          # no packet sent: just picks this host's LAN address
+        LAN = u.getsockname()[0]
+    except OSError:
+        LAN = None
+    u.close()
+
+    def lan_get(target, host_hdr):
+        s = socket.create_connection((LAN, PORT), timeout=5)
+        s.sendall((f"GET {target} HTTP/1.0\r\n" + (f"Host: {host_hdr}\r\n" if host_hdr is not None else "") + "\r\n").encode())
+        data = b""
+        while True:
+            d = s.recv(65536)
+            if not d:
+                break
+            data += d
+        s.close()
+        head = data.split(b"\r\n\r\n")[0].decode(errors="replace")
+        loc = re.search(r"\r\nLocation: ([^\r]*)", head)
+        return int(head.split()[1]), loc.group(1) if loc else None
+
+    if LAN and not LAN.startswith("127."):
+        st, loc = lan_get("/", f"{LAN}:{PORT}")
+        check("redirect: none while the HTTPS front is down (page served on plain HTTP)", st == 200 and loc is None, (st, loc))
+    else:
+        check("redirect: this host has a non-loopback address for the test", False, LAN)
+
     tlog = open(os.path.join(D, "tls.err"), "w")
     tproc = subprocess.Popen([BIN, "tls"], env=tenv, stderr=tlog)
     time.sleep(1.5)
     try:
+        if LAN and not LAN.startswith("127."):
+            st, loc = lan_get("/api/log?after=3", f"cam.local:{PORT}")
+            check("redirect: 307 to https, Host without its port, path + query kept",
+                  st == 307 and loc == f"https://cam.local:{TPORT}/api/log?after=3", (st, loc))
+            st, loc = lan_get("/", None)
+            check("redirect: no Host -> the address it was reached on", st == 307 and loc == f"https://{LAN}:{TPORT}/", (st, loc))
+            st, loc = lan_get("/", "evil.example/x@y")
+            check("redirect: odd Host ignored -> the address", st == 307 and loc == f"https://{LAN}:{TPORT}/", (st, loc))
+            st, loc = lan_get("/", "[fe80::1]:80")
+            check("redirect: [v6]:port Host", st == 307 and loc == f"https://[fe80::1]:{TPORT}/", (st, loc))
+        st, *_ = http("GET", "/")
+        check("redirect: loopback (the front) still served plain", st == 200, st)
         kp, cp, sp = (os.path.join(ETC, "webd_tls." + x) for x in ("key", "crt", "san"))
         host = socket.gethostname()
         check("tls: key (32 bytes, 0600), certificate and san written",
@@ -368,6 +409,7 @@ try:
                 break
             time.sleep(1)
         m = re.search(r"webd=([0-9a-f]{32})", resp.getheader("Set-Cookie") or "")
+        check("tls: session cookie is Secure", "; Secure" in (resp.getheader("Set-Cookie") or ""), resp.getheader("Set-Cookie"))
         tc.request("GET", "/api/status", headers={"Cookie": "webd=" + (m.group(1) if m else "")})
         resp = tc.getresponse(); body = resp.read()
         check("tls: login and API through the front", m and resp.status == 200 and b"uptime" in body, (resp.status, body[:80]))

@@ -26,7 +26,7 @@ manifest).
 `/etc/config/ak_setup.conf` (optional, `key=value`): `telnet=0|1`, `ftp=0|1` (default 1),
 `hostname=NAME` (default `IPCamera`; letters, digits, `-`, up to 63): sent as the DHCP host name,
 which is what routers show, and set as the system hostname. The setup page writes `IPC-<name>`.
-`web=0|1` (default 1): the web interface (`bin/webd`, port 80, plus `webd tls` on 443, in the image
+`web=0|1` (default 1): the web interface (`bin/webd`, port 80 redirecting to `webd tls` on 443, in the image
 when the payload has it). Other files `/etc/config` gets from the running image: `webd_tls.{key,crt,san}`
 (the HTTPS certificate, made by `webd tls`) and `ak_rtsp_tune.conf` (saved tuning, written by the
 web page's Save on camera / `SAVE` on :8091).
