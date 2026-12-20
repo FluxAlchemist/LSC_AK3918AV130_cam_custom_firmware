@@ -178,7 +178,10 @@ cp -a $T/chk/new $T/chk/new_m && chmod -R g-w $T/chk/new_m
 # sbin/sd_update.sh (passwd fix, reset_rtsp), sbin/main.sh (hostname, webd) and bin/ak_rtsp (stream
 # login, local control socket) are newer than edd036d2's, and bin/webd is new: those are compared
 # with the payload instead.
-check "on-'camera' build = edd036d2 + bin/webd, except main.sh/sd_update.sh/ak_rtsp (contents, links, modes except g+w)" "cmp -s $T/chk/new/sbin/sd_update.sh $T/sd/ak_setup/payload/sbin/sd_update.sh && cmp -s $T/chk/new/sbin/main.sh $T/sd/ak_setup/payload/sbin/main.sh && cmp -s $T/chk/new/bin/ak_rtsp $T/sd/ak_setup/payload/bin/ak_rtsp && cmp -s $T/chk/new/bin/webd $T/sd/ak_setup/payload/bin/webd && [ \$(stat -c%a $T/chk/new/bin/webd) = 755 ] && diff -r --no-dereference -x sd_update.sh -x main.sh -x ak_rtsp -x webd $T/chk/ref $T/chk/new_m > /dev/null && diff <(cd $T/chk/ref && find . -printf '%p %m %l\n' | sort) <(cd $T/chk/new_m && find . ! -path ./bin/webd -printf '%p %m %l\n' | sort) > /dev/null"
+check "on-'camera' build = edd036d2 + bin/webd, except main.sh/sd_update.sh/ak_rtsp (contents, links, modes except g+w)" "cmp -s $T/chk/new/sbin/sd_update.sh $T/sd/ak_setup/payload/sbin/sd_update.sh && cmp -s $T/chk/new/sbin/main.sh $T/sd/ak_setup/payload/sbin/main.sh && cmp -s $T/chk/new/bin/ak_rtsp $T/sd/ak_setup/payload/bin/ak_rtsp && cmp -s $T/chk/new/bin/webd $T/sd/ak_setup/payload/bin/webd && [ \$(stat -c%a $T/chk/new/bin/webd) = 755 ] && diff -r --no-dereference -x sd_update.sh -x main.sh -x ak_rtsp -x webd -x card_update.sh -x VERSION -x payload.md5 $T/chk/ref $T/chk/new_m > /dev/null && diff <(cd $T/chk/ref && find . -printf '%p %m %l\n' | sort) <(cd $T/chk/new_m && find . ! -path ./bin/webd ! -path ./sbin/card_update.sh ! -path ./VERSION ! -path ./payload.md5 -printf '%p %m %l\n' | sort) > /dev/null"
+check "image has /usr/VERSION = payload VERSION" "cmp -s $T/chk/new/VERSION $T/sd/ak_setup/payload/VERSION"
+check "image has /usr/payload.md5 = payload MD5SUMS" "cmp -s $T/chk/new/payload.md5 $T/sd/ak_setup/payload/MD5SUMS"
+check "image has sbin/card_update.sh" "cmp -s $T/chk/new/sbin/card_update.sh $T/sd/ak_setup/payload/sbin/card_update.sh"
 check "squashfs is gzip, 128K" "unsquashfs -s $T/mtd/mtd7 | grep -q 'Compression gzip' && unsquashfs -s $T/mtd/mtd7 | grep -q 'Block size 131072'"
 check "wpa_supplicant.conf: hex ssid, quoted psk" "ssid_ok && psk_ok"
 check "shadow: root hash verifies" hash_ok
@@ -267,6 +270,19 @@ check "AKS_SOUND=0: silent" "[ ! -e $T/snd.raw ]"
 check "unknown sound name rejected" "! AKS_PCM=$T/snd.raw $QEMU -cpu arm926 $T/aks/setupd.arm sound bogus 2>/dev/null"
 ln -sf $T/aks/setupd.arm $T/watchdog
 check "stub as /usr/bin/watchdog exits 0 at once" "timeout 5 $QEMU -cpu arm926 $T/watchdog; [ \$? = 0 ]"
+
+echo "=== 7. a payload whose main.sh lost the card update: verify refuses, APP untouched"
+pkill -f "$T/aks/setupd.arm"; pkill -9 -f "$T/aks/setup.sh"; sleep 0.5
+setup_world
+touch $T/sd/ak_setup/allow_untested
+sed -i '/card_update/d' $T/sd/ak_setup/payload/sbin/main.sh
+(cd $T/sd/ak_setup/payload && md5sum $(awk '{print $2}' MD5SUMS) > MD5SUMS.new && mv MD5SUMS.new MD5SUMS)
+start_setupd; api wait 60 > /dev/null
+install_good > /dev/null
+api wait 300 > $T/w
+check "verify refuses: would lose the card update" "api log 40 | grep -q 'image would lose the card update: sbin/main.sh never runs card_update.sh'"
+check "flash never ran" "grep -q 'verify=fail' $T/w && grep -q 'flash=pending' $T/w"
+check "APP untouched" "cmp -s $T/mtd/mtd7 $DUMP/mtdblock7.bin"
 
 pkill -f "$T/aks/setupd.arm"; pkill -9 -f "$T/aks/setup.sh"; kill $(cat $T/aks/wdt.pid) 2>/dev/null
 echo "=== $PASS passed, $FAILS failed"

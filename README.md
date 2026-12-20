@@ -154,9 +154,17 @@ and verifies it, and restarts on your network. Soft tones and the status LED rep
 Details, safety checks and test results: [SD-Card Setup Mode](docs/sd_card_ap_setup.md),
 [tools/setup_mode/](tools/setup_mode/README.md).
 
-> ⚠️ So far tested on **one** unit. Cameras with a different kernel build get *backup only*
-> unless you opt in (`ak_setup/allow_untested`). There is no prebuilt card yet: build it from
-> source (WSL).
+> ⚠️ So far tested on three units (hardware revisions 3215672.1, .2 and .3). Cameras with a
+> different kernel build get *backup only* unless you opt in (`ak_setup/allow_untested`). There
+> is no prebuilt card yet: build it from source (WSL).
+
+### Updating an installed camera
+Copy the new `ak_setup/` folder (from `make_card.sh`) onto the camera's card and power-cycle it.
+At boot the camera sees that the card's firmware differs from its own, builds the new image from
+**its own** drivers (like the setup does), checks it, flashes it and restarts; the LED blinks fast
+meanwhile and `ak_setup/update.log` on the card says what happened. Your settings are kept, and the
+card can stay in: the next boot finds nothing to do. Details:
+[tools/clean_app/](tools/clean_app/README.md).
 
 ---
 

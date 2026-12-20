@@ -158,4 +158,12 @@ touch $D/ready
 if kill -0 "$(cat $D/wdt.pid 2>/dev/null)" 2>/dev/null; then log "watchdog feeder running ($(cat $D/wdt.log))"
 else log "WARNING: watchdog feeder not running: $(cat $D/wdt.log)"; fi
 log "setup page on http://$IP/"
+
+# --- optional: root shell for checking a new hardware revision before installing ---
+# ak_setup/debug_shell on the card (empty file): telnet $IP 2323, no password.
+# Only reachable through this WPA2 AP; nothing is written to flash.
+if [ -f $SD/ak_setup/debug_shell ]; then
+    if /bin/busybox telnetd -p 2323 -l /bin/sh; then log "debug shell: telnet $IP 2323 (no password)"
+    else log "WARNING: debug shell did not start"; fi
+fi
 exit 0

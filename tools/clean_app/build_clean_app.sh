@@ -56,11 +56,16 @@ echo "hw ini: ptz_support=$PTZ net_mode=$NET"
 mkdir -p payload/bin payload/sbin
 tr -d '\r' < "$HERE/main.sh" > payload/sbin/main.sh
 tr -d '\r' < "$HERE/sd_update.sh" > payload/sbin/sd_update.sh
+tr -d '\r' < "$HERE/card_update.sh" > payload/sbin/card_update.sh
 cp "$AKRTSP" payload/bin/ak_rtsp
 cp "$FLASH_TOOL" payload/bin/flash_tool
 WEBD="${WEBD:-$REPO/src/webd/webd}"     # WEBD=none: image without the web interface
 if [ "$WEBD" != none ]; then cp "$WEBD" payload/bin/webd; echo "webd: $WEBD $(md5sum < "$WEBD" | cut -d' ' -f1)"; fi
 echo "flash_tool: $FLASH_TOOL $(md5sum < "$FLASH_TOOL" | cut -d' ' -f1)"
+# same payload identity as a card's (make_card.sh): /usr/VERSION + /usr/payload.md5
+bash "$HERE/payload_version.sh" > payload/VERSION
+(cd payload && md5sum VERSION $(find bin sbin -type f | sort) > MD5SUMS)
+echo "version: $(cat payload/VERSION)"
 tr -d '\r' < "$HERE/assemble_app.sh" > assemble_app.sh
 sh assemble_app.sh stock payload new
 
@@ -69,6 +74,7 @@ echo "=== checks"
 FAIL=0
 sh -n new/sbin/main.sh && echo "main.sh: syntax ok" || { echo "main.sh: SYNTAX ERROR"; FAIL=1; }
 sh -n new/sbin/sd_update.sh && echo "sd_update.sh: syntax ok" || { echo "sd_update.sh: SYNTAX ERROR"; FAIL=1; }
+sh -n new/sbin/card_update.sh && echo "card_update.sh: syntax ok" || { echo "card_update.sh: SYNTAX ERROR"; FAIL=1; }
 # sd_update.sh runs while /usr is being overwritten: every command it runs must
 # be a shell builtin, in ROOTFS /bin or /sbin, or one of the applets it links
 # into /tmp/ak_update/bin itself.
@@ -77,6 +83,11 @@ for c in mkdir ln cat cp mv sync grep sed stat mount umount mknod sleep reboot l
 done
 # (/usr/modules is only read before flashing starts; /usr/bin and /usr/sbin are off limits.)
 grep -v '^\s*#' new/sbin/sd_update.sh | grep -qE '/usr/s?bin' && { echo "sd_update.sh references /usr/bin or /usr/sbin"; FAIL=1; }
+# card_update.sh too (it then runs the card's setup.sh, which follows the same rule)
+for c in mkdir ln cat cp mv rm sync sed chmod sleep sh; do   # keep in sync with card_update.sh (printf: shell builtin)
+    [ -e "$ROOTFS/bin/$c" ] || [ -e "$ROOTFS/sbin/$c" ] || { echo "card_update.sh: $c not in ROOTFS"; FAIL=1; }
+done
+grep -v '^\s*#' new/sbin/card_update.sh | grep -qE '/usr/s?bin' && { echo "card_update.sh references /usr/bin or /usr/sbin"; FAIL=1; }
 # every /usr path main.sh and sensor_driver.sh use (outside comments) must be in
 # the new image; motor/eth are only loaded when the hw ini enables them
 for p in $(grep -hv '^\s*#' new/sbin/main.sh new/sbin/sensor_driver.sh | grep -oE '/usr/[A-Za-z0-9_./-]+' | sort -u); do
@@ -115,7 +126,7 @@ diff -r --no-dereference new rt > /dev/null && echo "round trip: identical" || {
 # per-unit and stock-copied files byte-identical to the stock dump
 BAD=0
 for f in $(cd rt && find . -type f | sort); do
-    case $f in ./sbin/main.sh|./sbin/sd_update.sh|./bin/ak_rtsp|./bin/flash_tool|./bin/webd) continue ;; esac
+    case $f in ./sbin/main.sh|./sbin/sd_update.sh|./sbin/card_update.sh|./bin/ak_rtsp|./bin/flash_tool|./bin/webd|./VERSION|./payload.md5) continue ;; esac
     cmp -s "rt/$f" "stock/$f" || { echo "DIFFERS from stock: $f"; BAD=1; }
 done
 [ $BAD = 0 ] && echo "all stock-derived files byte-identical to the dump"

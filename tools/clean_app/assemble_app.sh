@@ -6,8 +6,9 @@
 #   sh assemble_app.sh STOCK PAYLOAD OUT
 #     STOCK    stock APP tree: an unpacked dump (build_clean_app.sh, PC) or the
 #              camera's own mounted /usr (setup mode, tools/setup_mode/card/setup.sh)
-#     PAYLOAD  our files at their APP paths: sbin/main.sh, sbin/sd_update.sh,
-#              bin/ak_rtsp, bin/flash_tool (copied with symlinks followed, mode 0755)
+#     PAYLOAD  our files at their APP paths: sbin/main.sh, sbin/sd_update.sh, sbin/card_update.sh,
+#              bin/ak_rtsp, bin/flash_tool (copied with symlinks followed, mode 0755), plus
+#              VERSION and MD5SUMS (become /usr/VERSION and /usr/payload.md5)
 #     OUT      new tree; must not exist yet
 #
 # One file list for both builds, so an image built on the camera has the same
@@ -64,11 +65,18 @@ for ko in "$S"/modules/*.ko; do
     cp -a "$ko" "$N/modules/" || fail "cp $ko"
 done
 # ours
-for f in sbin/main.sh sbin/sd_update.sh bin/ak_rtsp bin/flash_tool; do
+for f in sbin/main.sh sbin/sd_update.sh sbin/card_update.sh bin/ak_rtsp bin/flash_tool; do
     [ -f "$P/$f" ] || fail "payload has no $f"
     cp "$P/$f" "$N/$f" || fail "cp payload $f"
     chmod 0755 "$N/$f"
 done
+# which payload this image was built from: card_update.sh compares a card's
+# payload MD5SUMS with payload.md5 to decide whether to update
+for f in VERSION MD5SUMS; do
+    [ -f "$P/$f" ] || fail "payload has no $f"
+done
+cp "$P/VERSION" "$N/VERSION" && cp "$P/MD5SUMS" "$N/payload.md5" || fail "cp payload VERSION/MD5SUMS"
+chmod 0644 "$N/VERSION" "$N/payload.md5"
 # optional: payloads made before the web interface have no webd
 for f in bin/webd; do
     [ -f "$P/$f" ] || continue

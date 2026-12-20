@@ -112,6 +112,14 @@ if [ -b /dev/mmcblk0 ] && sh /usr/sbin/tf_mount.sh && [ -d /mnt/ak_update ]; the
     cp /usr/sbin/sd_update.sh /usr/bin/flash_tool /tmp/ak_update/
     sh /tmp/ak_update/sd_update.sh
 fi
+# A release card (ak_setup/payload/) whose payload differs from this image's:
+# card_update.sh builds a new image on the camera from this unit's own files and
+# flashes it (it restarts; it returns only when there is nothing to do or it
+# refused). setup.sh's verify step refuses images where this call is missing or
+# comes after the sensor driver: keep it here.
+if [ -d /mnt/ak_setup/payload ]; then
+    cp /usr/sbin/card_update.sh /tmp/ && sh /tmp/card_update.sh
+fi
 umount /mnt 2>/dev/null
 
 # Per-unit sensor script (stock): ak_isp, sensor, venc modules + /tmp/sensor_isp.conf.
@@ -207,6 +215,74 @@ net_keepalive()
 }
 [ -f $WPA_CONF ] || log "no $WPA_CONF: WiFi not configured"
 net_keepalive &
+
+# --- 5b. Boot status on the card (camera_status.txt) ---
+# Only when the card is one of ours (has ak_update/ or ak_setup/): after 60 s,
+# then every 30 s until the network is up (max ~5 min), write what the network
+# is doing, so a camera that never shows up on the LAN can be diagnosed by
+# reading the card on a PC. Never contains the WiFi password. Mounted only for
+# the write itself (hand power cycles leave a mounted FAT dirty).
+boot_status()
+{
+    F=/tmp/camera_status.txt
+    ip=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
+    ws=$(wpa_cli -i wlan0 status 2>/dev/null)
+    st=$(echo "$ws" | sed -n 's/^wpa_state=//p')
+    want=$(sed -n 's/^[[:space:]]*ssid=//p' $WPA_CONF 2>/dev/null | head -n 1)
+    scan=""
+    if [ -z "$ip" ] && [ -n "$ws" ]; then
+        wpa_cli -i wlan0 scan > /dev/null 2>&1; sleep 4
+        scan=$(wpa_cli -i wlan0 scan_results 2>/dev/null | tail -n +2)
+    fi
+    # ssid= in the conf is hex (setupd) or "quoted"; compare in the same form.
+    seen=""
+    case $want in
+        \"*) w=${want#\"}; w=${w%\"}; echo "$scan" | cut -f5 | grep -qxF "$w" && seen=yes ;;
+        ?*)  echo "$scan" | cut -f5 | while read -r s; do
+                 [ "$(printf '%s' "$s" | hexdump -v -e '/1 "%02x"')" = "$want" ] && echo yes
+             done | grep -q yes && seen=yes ;;
+    esac
+    if [ -n "$ip" ]; then verdict="OK: on the network as $ip"
+    elif [ ! -f $WPA_CONF ]; then verdict="no WiFi configured (/etc/config/wpa_supplicant.conf missing)"
+    elif [ -z "$ws" ]; then verdict="wpa_supplicant not answering (no ctrl_interface in the conf, or not running)"
+    elif [ "$st" = COMPLETED ]; then verdict="joined the WiFi but got no IP address from DHCP"
+    elif [ -z "$seen" ]; then verdict="configured network not seen in the scan: wrong name, out of range, or 5 GHz only (the camera is 2.4 GHz)"
+    else verdict="network is visible but joining fails ($st): most likely a wrong WiFi password"; fi
+    {
+        echo "camera_status.txt, written by main.sh $(cut -d' ' -f1 /proc/uptime) s after boot"
+        echo "result:   $verdict"
+        echo "hostname: $(hostname)"
+        echo "mac:      $(cat /sys/class/net/wlan0/address 2>/dev/null)"
+        echo "ip:       ${ip:-none}"
+        echo "gateway:  $(route -n 2>/dev/null | awk '$1 == "0.0.0.0" {print $2; exit}')"
+        echo "wifi ssid configured: $want   (hex = setup page; key_mgmt $(sed -n 's/^[[:space:]]*key_mgmt=//p' $WPA_CONF 2>/dev/null | head -n 1))"
+        echo "kernel:   $(cat /proc/version)"
+        echo
+        echo "--- wpa_cli status"
+        echo "$ws" | grep -v -i -E 'passphrase|psk'
+        if [ -n "$scan" ]; then
+            echo; echo "--- networks seen (bssid / MHz / signal / flags / name)"; echo "$scan"
+        fi
+        echo; echo "--- log (wifi)"
+        grep -i -E 'wlan|wpa|udhcpc|atbm|dhcp' /var/log/messages 2>/dev/null | tail -n 30
+        dmesg | grep -i -E 'wlan|atbm|cfg80211' | tail -n 15
+    } > $F 2>&1
+    if sh /usr/sbin/tf_mount.sh; then
+        if [ -d /mnt/ak_update ] || [ -d /mnt/ak_setup ]; then
+            cp $F /mnt/camera_status.txt && log "wrote camera_status.txt to the card: $verdict"
+            sync
+        fi
+        umount /mnt 2>/dev/null
+    fi
+    [ -n "$ip" ]
+}
+if [ -b /dev/mmcblk0 ]; then
+    (
+        sleep 60
+        t=60
+        until boot_status || [ $t -ge 300 ]; do sleep 30; t=$((t + 30)); done
+    ) &
+fi
 
 # --- 6. Management access (default on; telnet is the recovery path) ---
 # Logins use /etc/config/shadow as it is; nothing here copies over it.

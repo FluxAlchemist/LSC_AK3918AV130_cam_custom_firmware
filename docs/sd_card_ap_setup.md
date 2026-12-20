@@ -221,8 +221,17 @@ Made by `tools/setup_mode/make_card.sh` (§7.2). FAT32.
     udhcpd.conf            172.14.10.10-.50, router + DNS = 172.14.10.1
     MD5SUMS                of the six files above (checked by /hostapd after copying to RAM)
     payload/               our side of the clean APP, the same for every unit:
-        bin/ak_rtsp  bin/flash_tool  sbin/main.sh  sbin/sd_update.sh  MD5SUMS
+        VERSION  bin/ak_rtsp  bin/webd  bin/flash_tool  sbin/main.sh  sbin/sd_update.sh
+        sbin/card_update.sh  MD5SUMS   (VERSION and MD5SUMS become /usr/VERSION and
+                           /usr/payload.md5; an installed camera booting with this card updates
+                           itself when its payload.md5 differs: tools/clean_app/README.md)
+    update.log             written by an installed camera's card update
+    update.failed          written when a card update failed before flashing: that payload
+                           is not retried until the file is deleted
     allow_untested         (optional, empty) allow install on an untested kernel build
+    debug_shell            (optional, empty) root shell on telnet 172.14.10.1:2323, no password,
+                           only via the setup AP: check a new hardware revision (or run
+                           payload/bin/ak_rtsp from /tmp/sd) on stock before installing
     setup.log              written by the camera (synced per line)
     build/app.squashfs     written by the camera: the image it built (+ .md5); usable later
                            as ak_update/app.squashfs for the SD update hook
@@ -351,7 +360,7 @@ chunk and setup.sh the whole partition, so interference would show up as retries
 | 1 | backup | `original_firmware/` absent → read `/dev/mtd0..7` to `original_firmware.tmp/`, each read twice (file + an independent second read of the device must have the same MD5; up to 3 tries), write `MD5SUMS`, drop caches, `md5sum -c` re-read from the card, then rename to `original_firmware/`. Needs 12 MB free. An existing backup is **kept** if `MD5SUMS` verifies and its UBOOT/DTB/KERNEL/ROOTFS copies equal the flash (this project never writes those, so it is this unit's). Same but no `MD5SUMS` (the backup on this camera's card today) → kept, `MD5SUMS` added (CONFIG/APP can't be compared with the flash, they legitimately change). Anything else (another unit's, damaged) → moved to `original_firmware.oldN`, never deleted, and a fresh backup is written. |
 | 2 | unit | Copy this unit's files **from the mounted `/usr`** with `assemble_app.sh`, plus the payload (MD5SUMS checked again); needs 16 MB free RAM. |
 | 3 | build | `mksquashfs stage app.squashfs -comp gzip -b 131072 -noappend -all-root -processors 1 -mem 8M -percentage` |
-| 4 | verify | Pad with 0xFF to 5,242,880 bytes; MD5; **the same checks as `sd_update.sh`** (loop-mount, `sbin/main.sh` present, every module shared with `/usr` byte-identical, `ak_isp.ko` + WiFi driver present); round trip: every staged file, link and directory is in the image unchanged and the entry counts match; payload files match their MD5SUMS. Then frees the stage and saves a copy to `ak_setup/build/app.squashfs` (+ `.md5`). |
+| 4 | verify | Pad with 0xFF to 5,242,880 bytes; MD5; **the same checks as `sd_update.sh`** (loop-mount, `sbin/main.sh` present, every module shared with `/usr` byte-identical, `ak_isp.ko` + WiFi driver present); **boot gates** that keep the card path alive (`sbin/main.sh`, `sbin/sd_update.sh`, `sbin/card_update.sh` present and parse, `bin/flash_tool` present, `main.sh` calls `card_update.sh` before the sensor driver: else *image would lose the card update*); round trip: every staged file, link and directory is in the image unchanged and the entry counts match; payload files match their MD5SUMS. Then frees the stage and saves a copy to `ak_setup/build/app.squashfs` (+ `.md5`). |
 | 5 | flash | Image still matches its MD5, watchdog feeder alive, nothing running from `/usr` (else killed). `flash_tool` (the proven `086bd8c1` from the payload) → `/dev/mtd7`, up to 3 tries, each checked with an independent `md5sum /dev/mtd7`. `@dirty 1` before the first write, `@dirty 0` once verified. |
 | 6 | settings | setupd writes `/etc/config/wpa_supplicant.conf`, `shadow`, `ak_setup.conf` (§3.3); CONFIG is jffs2 and not touched by the flash. Only after a verified flash. |
 | 7 | finish | Rename `_ht_ap_mode.conf` → `.done`, last log line, sync, unmount the card, `reboot -f`; if that is ignored for 10 s, SIGKILL the feeder so the hardware watchdog resets the board (~7 s). |

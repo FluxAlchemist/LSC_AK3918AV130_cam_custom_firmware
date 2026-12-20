@@ -109,6 +109,24 @@ image_checks()
     return 1
 }
 
+# The card is the way back from a bad update (card_update.sh, sd_update.sh), and it
+# runs from the image being flashed: refuse an image that would lose it. $1 = the
+# mounted new image. Prints the reason and returns 1 on failure.
+boot_gates()
+{
+    for s in sbin/main.sh sbin/sd_update.sh sbin/card_update.sh; do
+        [ -f "$1/$s" ] || { echo "no $s"; return 1; }
+        sh -n "$1/$s" 2> /dev/null || { echo "$s has a syntax error"; return 1; }
+    done
+    [ -f "$1/bin/flash_tool" ] || { echo "no bin/flash_tool"; return 1; }
+    # main.sh must call card_update.sh before it starts the sensor (comments excluded)
+    c=$(grep -n 'card_update\.sh' "$1/sbin/main.sh" | grep -v '^[0-9]*:[[:space:]]*#' | head -n 1 | cut -d: -f1)
+    s=$(grep -n 'sensor_driver\.sh' "$1/sbin/main.sh" | grep -v '^[0-9]*:[[:space:]]*#' | head -n 1 | cut -d: -f1)
+    [ -n "$c" ] || { echo "sbin/main.sh never runs card_update.sh"; return 1; }
+    [ -z "$s" ] || [ "$c" -lt "$s" ] || { echo "sbin/main.sh runs card_update.sh only after the sensor driver"; return 1; }
+    return 0
+}
+
 # Flash $1 (md5 $2) to APP with flash_tool, 3 tries, each verified by an
 # independent md5 of the raw /dev/mtd7.
 flash_img()
@@ -293,7 +311,7 @@ unit)
     cp $PAY/bin/flash_tool $D/flash_tool && chmod 0755 $D/flash_tool || die "cannot copy flash_tool"
     set -f      # file names like bin/[ must not be globbed
     for f in $(cd $STAGE && find . -type f | sort); do
-        case $f in ./sbin/main.sh|./sbin/sd_update.sh|./bin/ak_rtsp|./bin/flash_tool|./bin/webd) continue ;; esac
+        case $f in ./sbin/main.sh|./sbin/sd_update.sh|./sbin/card_update.sh|./bin/ak_rtsp|./bin/flash_tool|./bin/webd|./VERSION|./payload.md5) continue ;; esac
         cmp -s $STAGE/$f $USR/$f || die "staged $f differs from $USR/$f"
     done
     set +f
@@ -322,6 +340,7 @@ verify)
     WANT=$(md5 $IMG)
     pct 20
     r=$(image_checks $IMG 0) || die "image check: $r"
+    r=$(boot_gates $D/new) || { umount $D/new; die "image would lose the card update: $r"; }
     pct 40
     # round trip: every staged entry is in the image, unchanged
     n_stage=$(cd $STAGE && find . | wc -l)

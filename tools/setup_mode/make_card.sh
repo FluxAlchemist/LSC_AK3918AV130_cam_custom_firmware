@@ -15,8 +15,8 @@
 #   hostapd               entry script the stock hook runs
 #   ak_setup/             setupd hostapd_real mksquashfs setup.sh assemble_app.sh
 #                         udhcpd.conf MD5SUMS
-#   ak_setup/payload/     our side of the clean APP: bin/ak_rtsp bin/flash_tool
-#                         sbin/main.sh sbin/sd_update.sh + MD5SUMS
+#   ak_setup/payload/     our side of the clean APP: VERSION bin/ak_rtsp bin/flash_tool
+#                         sbin/main.sh sbin/sd_update.sh sbin/card_update.sh + MD5SUMS
 # The camera adds original_firmware/ (backup), ak_setup/setup.log and
 # ak_setup/build/app.squashfs. No .bin file in the card root, ever: stock
 # firmware auto-flashes those on every boot.
@@ -51,15 +51,19 @@ cp "$B/hostapd" "$A/hostapd_real"
 
 lf "$REPO/tools/clean_app/main.sh" "$P/sbin/main.sh"
 lf "$REPO/tools/clean_app/sd_update.sh" "$P/sbin/sd_update.sh"
+lf "$REPO/tools/clean_app/card_update.sh" "$P/sbin/card_update.sh"
 cp "$AKRTSP" "$P/bin/ak_rtsp"
 cp "$FLASH_TOOL" "$P/bin/flash_tool"
-PFILES="bin/ak_rtsp bin/flash_tool sbin/main.sh sbin/sd_update.sh"
+# VERSION = repo VERSION + commit (+ -dirty): shown to the user; the update decision
+# itself compares the whole payload MD5SUMS (card_update.sh)
+bash "$REPO/tools/clean_app/payload_version.sh" > "$P/VERSION"
+PFILES="VERSION bin/ak_rtsp bin/flash_tool sbin/main.sh sbin/sd_update.sh sbin/card_update.sh"
 if [ "$WEBD" != none ]; then cp "$WEBD" "$P/bin/webd"; PFILES="$PFILES bin/webd"; fi
 (cd "$P" && md5sum $PFILES > MD5SUMS)
 
 # --- checks ---
 FAIL=0
-for s in "$OUT/hostapd" "$A/setup.sh" "$A/assemble_app.sh" "$P/sbin/main.sh" "$P/sbin/sd_update.sh"; do
+for s in "$OUT/hostapd" "$A/setup.sh" "$A/assemble_app.sh" "$P/sbin/main.sh" "$P/sbin/sd_update.sh" "$P/sbin/card_update.sh"; do
     sh -n "$s" && busybox sh -n "$s" || { echo "SYNTAX ERROR: $s"; FAIL=1; }
     head -c 10 "$s" | grep -q '^#!/bin/sh' || { echo "no #!/bin/sh: $s"; FAIL=1; }
 done
