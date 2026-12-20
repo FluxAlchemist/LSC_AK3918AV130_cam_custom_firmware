@@ -80,6 +80,7 @@ typedef struct {
     /* This client's place in stream.c's rings (set at PLAY), its copy of the
      * current frame, and its own audio RTP timestamp origin. */
     uint32_t vseq, aseq;
+    int      stream;       /* STREAM_MAIN, or STREAM_SUB for .../sub (see stream_for_uri) */
     uint8_t *vbuf;
     size_t   vcap;
     uint32_t audio_ts_base;
@@ -335,6 +336,67 @@ static void handle_backchannel_rtp(const uint8_t *pkt, size_t len) {
     audio_talk_push_g711(pkt + hdr, payload_len, pkt[1] & 0x7f);
 }
 
+/* Which video stream a request URI asks for: the substream for a path that
+ * starts with /sub or /stream2 (rtsp://<camera>/sub, and its SETUP URIs
+ * .../sub/streamid=0), the main stream for anything else (the server stays
+ * path-agnostic for it, as before). */
+static int stream_for_uri(CharSlice99 uri) {
+    char path[256];
+    size_t n = uri.len < sizeof(path) - 1 ? uri.len : sizeof(path) - 1;
+    memcpy(path, uri.ptr, n);
+    path[n] = '\0';
+    const char *p = strstr(path, "://");
+    p = p ? strchr(p + 3, '/') : path;
+    if (!p) return STREAM_MAIN;
+    static const char *const sub[] = { "/sub", "/stream2" };
+    for (size_t i = 0; i < sizeof(sub) / sizeof(sub[0]); i++) {
+        size_t l = strlen(sub[i]);
+        if (strncasecmp(p, sub[i], l) == 0 && (p[l] == '\0' || p[l] == '/' || p[l] == '?'))
+            return STREAM_SUB;
+    }
+    return STREAM_MAIN;
+}
+
+static void base64(const uint8_t *in, size_t len, char *out) {
+    static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = (uint32_t)in[i] << 16 | (i + 1 < len ? (uint32_t)in[i + 1] << 8 : 0) | (i + 2 < len ? in[i + 2] : 0);
+        out[o++] = t[(v >> 18) & 63];
+        out[o++] = t[(v >> 12) & 63];
+        out[o++] = i + 1 < len ? t[(v >> 6) & 63] : '=';
+        out[o++] = i + 2 < len ? t[v & 63] : '=';
+    }
+    out[o] = '\0';
+}
+
+/* The fmtp line's parameters beyond packetization-mode: profile-level-id and
+ * sprop-parameter-sets from the encoder's own SPS and PPS. Without them a
+ * client (go2rtc) has to start with a placeholder SPS until one arrives in the
+ * stream, and players take the picture's shape from that placeholder. Right
+ * after boot the encoder may not have made a keyframe yet: wait up to one GOP
+ * (2 s) for it; if there still is none, leave them out as before. */
+static void sdp_h264_params(int s, char *out, size_t cap) {
+    uint8_t sps[STREAM_PARAM_MAX], pps[STREAM_PARAM_MAX];
+    size_t sps_len = 0, pps_len = 0;
+    out[0] = '\0';
+    for (int waited = 0; !stream_video_params(s, sps, &sps_len, pps, &pps_len); waited += 50) {
+        if (waited >= 2500 || !stream_video_available(s)) {
+            printf("[ak_rtsp] no SPS/PPS yet: SDP without sprop-parameter-sets\n");
+            return;
+        }
+        usleep(50000);
+    }
+    char sps64[STREAM_PARAM_MAX * 2], pps64[STREAM_PARAM_MAX * 2];
+    base64(sps, sps_len, sps64);
+    base64(pps, pps_len, pps64);
+    if (sps_len >= 4)
+        snprintf(out, cap, ";profile-level-id=%02X%02X%02X;sprop-parameter-sets=%s,%s",
+                 sps[1], sps[2], sps[3], sps64, pps64);
+    else
+        snprintf(out, cap, ";sprop-parameter-sets=%s,%s", sps64, pps64);
+}
+
 static void Client_options(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *req) {
     VSELF(Client);
     (void)self; (void)req;
@@ -344,7 +406,15 @@ static void Client_options(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request 
 
 static void Client_describe(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *req) {
     VSELF(Client);
-    char sdp_buf[1024];
+    char sdp_buf[1536];
+
+    self->stream = stream_for_uri(req->start_line.uri);
+    if (self->stream == STREAM_SUB && !stream_video_available(STREAM_SUB)) {
+        smolrtsp_respond(ctx, SMOLRTSP_STATUS_NOT_FOUND, "No substream");
+        return;
+    }
+    char h264[STREAM_PARAM_MAX * 6];
+    sdp_h264_params(self->stream, h264, sizeof(h264));
 
     CharSlice99 require_val;
     self->backchannel_offered =
@@ -363,14 +433,14 @@ static void Client_describe(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request
         "m=video 0 RTP/AVP 96\r\n"
         "c=IN IP4 0.0.0.0\r\n"
         "a=rtpmap:96 H264/90000\r\n"
-        "a=fmtp:96 packetization-mode=1\r\n"
+        "a=fmtp:96 packetization-mode=1%s\r\n"
         "a=control:streamid=0\r\n"
         "m=audio 0 RTP/AVP 97\r\n"
         "c=IN IP4 0.0.0.0\r\n"
         "a=rtpmap:97 L16/%d/%d\r\n"
         "a=control:streamid=1\r\n",
         (unsigned long long)ak_real_sec(), (unsigned long long)ak_real_sec(),
-        AUDIO_SAMPLE_RATE, AUDIO_CHANNELS);
+        h264, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS);
 
     /* "sendonly" from the camera's SDP for the backchannel, as in the ONVIF
      * Streaming Specification examples. PCMA first: it's what go2rtc
@@ -417,6 +487,12 @@ static void Client_setup(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *r
     } else if (is_audio) {
         if (setup_audio_transport(self, ctx, req) < 0) return;
     } else {
+        /* A client may SETUP without DESCRIBE: the URI says which stream too. */
+        self->stream = stream_for_uri(req->start_line.uri);
+        if (self->stream == STREAM_SUB && !stream_video_available(STREAM_SUB)) {
+            smolrtsp_respond(ctx, SMOLRTSP_STATUS_NOT_FOUND, "No substream");
+            return;
+        }
         if (setup_video_transport(self, ctx, req) < 0) return;
     }
 
@@ -435,7 +511,7 @@ static void Client_play(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *re
      * starting at an older I-frame in the ring would add that much latency
      * for good. */
     if (!self->is_playing) {
-        self->vseq = stream_video_next();
+        self->vseq = stream_video_next(self->stream);
         self->aseq = stream_audio_next();
     }
     self->is_playing = true;
@@ -580,7 +656,7 @@ static int send_video_frames(Client *client)
 {
     stream_frame_t f;
     int r;
-    while ((r = stream_video_get(&client->vseq, &client->vbuf, &client->vcap, &f)) != 0) {
+    while ((r = stream_video_get(client->stream, &client->vseq, &client->vbuf, &client->vcap, &f)) != 0) {
         if (r == 2) {
             printf("[ak_rtsp] client fell behind, skipping to the newest I-frame\n");
             continue;

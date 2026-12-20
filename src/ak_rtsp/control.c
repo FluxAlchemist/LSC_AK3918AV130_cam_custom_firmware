@@ -609,7 +609,7 @@ static void do_video(int fd, int with_audio)
     struct timeval tv = { 5, 0 };      /* a reader stuck for 5 s is gone */
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     printf("[control] video reader started%s\n", with_audio ? " (with audio)" : "");
-    uint32_t seq = stream_video_last_idr(), aseq = stream_audio_next();
+    uint32_t seq = stream_video_last_idr(STREAM_MAIN), aseq = stream_audio_next();
     uint8_t *buf = NULL;
     size_t cap = 0;
     stream_frame_t f;
@@ -627,7 +627,7 @@ static void do_video(int fd, int with_audio)
             if (write_full(fd, hdr, hl) < 0 || write_full(fd, pcm, n * sizeof(int16_t)) < 0) goto out;
             sent = 1;
         }
-        r = stream_video_get(&seq, &buf, &cap, &f);
+        r = stream_video_get(STREAM_MAIN, &seq, &buf, &cap, &f);
         if (r == 2) continue;
         if (r == 1) {
             char hdr[80];

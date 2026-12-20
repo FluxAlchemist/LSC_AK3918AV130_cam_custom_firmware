@@ -51,9 +51,12 @@ int g_vid_sub  = -1;
 int g_vid_td   = -1;
 int g_venc_fd  = -1;
 int g_chn0_fd  = -1;
+int g_chn1_fd  = -1;
 
 void     *g_venc_virt = MAP_FAILED;
 uint32_t  g_venc_phys = 0;
+void     *g_venc1_virt = MAP_FAILED;
+uint32_t  g_venc1_phys = 0;
 
 void     *g_vi_bufs[VI_BUF_COUNT];
 uint32_t  g_vi_buf_sizes[VI_BUF_COUNT];
@@ -115,6 +118,10 @@ static void close_devices(void)
     uint32_t chn_id = 0;
 
     ioctl(g_chn0_fd, VENC_IOCTL_DEACTIVATE, &chn_id);
+    if (g_chn1_fd >= 0) {
+        uint32_t sub_id = SUB_ENC_CHN;
+        ioctl(g_chn1_fd, VENC_IOCTL_DEACTIVATE, &sub_id);
+    }
 
     int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     ioctl(g_vid_main, VI_IOCTL_STREAMOFF, &type);
@@ -136,6 +143,8 @@ static void close_devices(void)
     audio_stop();
 
     if (g_venc_virt != MAP_FAILED) munmap(g_venc_virt, ENC_VENC_SIZE);
+    if (g_venc1_virt != MAP_FAILED) munmap(g_venc1_virt, SUB_ENC_VENC_SIZE);
+    if (g_chn1_fd  >= 0) close(g_chn1_fd);
     if (g_chn0_fd  >= 0) close(g_chn0_fd);
     if (g_venc_fd  >= 0) close(g_venc_fd);
     if (g_vid_td   >= 0) close(g_vid_td);
@@ -199,6 +208,7 @@ int main(int argc, char **argv)
     control_start();
 
     int         no_isp_init       = 0;
+    int         no_substream      = 0;
     const char *grab_then_exit    = NULL;
     const char *auth_conf         = RTSP_AUTH_CONF;
     const char *tune_conf         = TUNE_CONF;
@@ -206,6 +216,8 @@ int main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--no-isp-init") == 0) {
             no_isp_init = 1;
+        } else if (strcmp(argv[i], "--no-substream") == 0) {
+            no_substream = 1;     /* main stream only, as before the substream */
         } else if (strcmp(argv[i], "--grab-then-exit") == 0 && i + 1 < argc) {
             grab_then_exit = argv[++i];
         } else if (strcmp(argv[i], "--auth-conf") == 0 && i + 1 < argc) {
@@ -288,6 +300,11 @@ int main(int argc, char **argv)
     if (venc_create_encoder()    < 0) goto err;
     if (venc_bind_vi()           < 0) goto err;
     if (venc_activate()          < 0) goto err;
+
+    /* The substream (rtsp://<camera>/sub): channel 1 after channel 0 is fully
+     * up. Non-fatal: without it the main stream runs as before. */
+    if (!no_substream) venc_open_sub();
+    else printf("[ak_rtsp] --no-substream: main stream only\n");
 
     night_start();  /* needs AE samples flowing, so start after ae_start() */
 

@@ -3,9 +3,10 @@
  * stubbed out, so RTSP clients can be pointed at it without a camera:
  *   make test-rtsp-host            (builds test_rtsp_host, x86_64 Linux)
  *   wsl ./test_rtsp_host 8554 auth.conf [tune.conf]
- * The fake encoder delivers 15 fps H.264-shaped frames (SPS+PPS+IDR every 30
- * frames, ~30 KB; P-frames ~6 KB in between; each a valid Annex-B NAL
- * sequence, not decodable video) and the fake mic a 256-sample period every
+ * Two fake encoders (main on fd 100, the substream on fd 101) deliver 15 fps
+ * H.264-shaped frames each (SPS+PPS+IDR every 30 frames, ~30 KB; P-frames
+ * ~6 KB in between; each a valid Annex-B NAL sequence, not decodable video;
+ * the SPS starts like a real one: Main profile, level 4.0 resp. 3.0) and the fake mic a 256-sample period every
  * 32 ms, so several clients, stalls and skips can be tested. Talkback audio
  * is counted and logged. control.c runs too (with the tuning modules stubbed),
  * so the local socket's VIDEO/AV/TALK serve webd_host the same way. */
@@ -32,11 +33,14 @@
 #include "rtsp_auth.h"
 #include "stream.h"
 
-int       g_chn0_fd = -1;
+int       g_chn0_fd = 100;
+int       g_chn1_fd = 101;
 void     *g_venc_virt;
 uint32_t  g_venc_phys;
+void     *g_venc1_virt;
+uint32_t  g_venc1_phys;
 
-static uint8_t g_frame[64 * 1024];
+static uint8_t g_frame[2][64 * 1024];
 
 static double now_ms(void)
 {
@@ -56,33 +60,37 @@ static size_t nal(uint8_t *p, uint8_t hdr, size_t len, uint8_t fill)
  * RELEASE_STREAM. One frame every 66.7 ms, EAGAIN in between. */
 int ioctl(int fd, int req, ...)
 {
-    (void)fd;
-    static double t0, next;
-    static uint32_t n;
+    static double t0[2], next[2];
+    static uint32_t count[2];
+    int c = fd == g_chn1_fd ? 1 : 0;
+    uint8_t *frame = g_frame[c];
     if ((unsigned)req != (unsigned)VENC_IOCTL_GET_STREAM) return 0;   /* RELEASE */
     double t = now_ms();
-    if (!t0) { t0 = next = t; }
-    if (t < next) { errno = EAGAIN; return -1; }
-    next += 1000.0 / ENC_FPS;
+    if (!t0[c]) { t0[c] = next[c] = t; }
+    if (t < next[c]) { errno = EAGAIN; return -1; }
+    next[c] += 1000.0 / ENC_FPS;
     va_list ap;
     va_start(ap, req);
     struct venc_stream_req *r = va_arg(ap, struct venc_stream_req *);
     va_end(ap);
     size_t len = 0;
+    uint32_t n = count[c];
     int idr = n % ENC_GOP == 0;
     if (idr) {
-        len += nal(g_frame + len, 0x67, 12, 0x11);     /* SPS */
-        len += nal(g_frame + len, 0x68, 4, 0x22);      /* PPS */
-        len += nal(g_frame + len, 0x65, 30000, 0x33);  /* IDR slice */
+        size_t at = len;
+        len += nal(frame + len, 0x67, 12, 0x11);       /* SPS: Main (77), level 4.0 / 3.0 */
+        frame[at + 5] = 77; frame[at + 6] = 0; frame[at + 7] = c ? 30 : 40;
+        len += nal(frame + len, 0x68, 4, 0x22);        /* PPS */
+        len += nal(frame + len, 0x65, c ? 8000 : 30000, 0x33);  /* IDR slice */
     } else
-        len += nal(g_frame + len, 0x41, 6000, 0x44);   /* P slice */
+        len += nal(frame + len, 0x41, c ? 1500 : 6000, 0x44);   /* P slice */
     uint64_t ts = (uint64_t)(n * 1000 / ENC_FPS);
     r->len = (int32_t)len;
     r->ts_lo = (int32_t)(uint32_t)ts;
     r->ts_hi = (int32_t)(ts >> 32);
     r->frame_type_raw = idr ? FRAME_TYPE_I : FRAME_TYPE_P;
     r->frame_offset = 0;
-    n++;
+    count[c]++;
     return 0;
 }
 
@@ -140,8 +148,10 @@ int main(int argc, char **argv)
     if (control_start() < 0) return 1;          /* also makes stdout line-buffered */
     control_load_tuning(argc > 3 ? argv[3] : "/tmp/ak_rtsp_tune_host.conf");
     rtsp_auth_load(argc > 2 ? argv[2] : RTSP_AUTH_CONF);
-    g_venc_virt = g_frame;
+    g_venc_virt = g_frame[0];
     g_venc_phys = 0;
+    g_venc1_virt = g_frame[1];
+    g_venc1_phys = 0;
     if (stream_start() < 0) return 1;
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);

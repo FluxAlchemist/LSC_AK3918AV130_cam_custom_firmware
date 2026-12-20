@@ -19,7 +19,7 @@ This document details the reverse-engineered hardware control mechanisms for the
 [B2I Bridge & VENC (ak_venc.ko)] ──> Hardware H.264 Main Profile Encoder (VBR+)
         │
         ▼
-[RTSP Server Engine] ──────────────> RTP / RTSP Video Stream (Port 554, path-agnostic)
+[RTSP Server Engine] ──────────────> RTP / RTSP Video Stream (Port 554: main on any path, sub on /sub)
 ```
 
 ### 1.1 Sensor Initialization (GC20C3)
@@ -36,6 +36,24 @@ The ISP hardware pipeline consists of 24 distinct hardware stages configured in 
 - **White Balance:** Calibrated static gains (`R=460, G=256, B=504`) eliminate the harsh blue cast present on raw uncalibrated boots.
 
 ---
+
+### 1.3 Two Encoders: Main Stream and Substream
+
+VI channel 1 (640x360) was always captured, for the YUV grab. It now also feeds encoder channel 1
+(`/dev/venc-chn1`): the same sequence as channel 0 (`QUERY_DMA` → `CREATE_POOL` ring + ext → `CREATE_ENC`
+→ `BIND_VI_CHN` to VI 1 → `ACTIVATE`), run after channel 0 is fully up, with its own size, level 3.0 and a
+384 kbps VBR+ ceiling (`g_venc_sub_cfg` in `venc.c`). `stream.c`'s pump reads both channels into a ring each.
+RTSP clients pick the substream with `/sub` or `/stream2`; every other path is the main stream, as before.
+Setting it up is non-fatal: if any step fails, the camera runs with the main stream only, and
+`--no-substream` turns it off. Measured on unit 1 (2026-12-19): both encoders leave the CPU idle (the encoding
+is in hardware), about 2 MB more RAM in use, the substream at ~45 kbps on a still night scene.
+
+### 1.4 SPS/PPS in the SDP
+
+`DESCRIBE` answers with `profile-level-id` and `sprop-parameter-sets` from the encoder's own SPS and PPS
+(`stream.c` keeps the newest pair it sees in front of a keyframe; right after boot `DESCRIBE` waits up to one
+GOP for it). Without them go2rtc started its MSE stream with a 128x96 placeholder SPS until the real one came in
+the stream, and browsers took the picture's shape from that placeholder: a 1080p picture shown as 1920x1440.
 
 ## 2. Important Discoveries & Kernel Fixes
 

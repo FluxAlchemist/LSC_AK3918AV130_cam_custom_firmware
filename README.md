@@ -164,12 +164,13 @@ Details, safety checks and test results: [SD-Card Setup Mode](docs/sd_card_ap_se
 
 Once booted into the custom firmware, the camera serves RTSP on standard port 554.
 
-The custom `ak_rtsp` server is **path-agnostic** (it serves the 1080p video + audio stream on any requested path or root `/`):
+The custom `ak_rtsp` server serves the 1080p video + audio stream on any requested path or root `/`, and a 640x360 substream on `/sub` (or `/stream2`):
 
 | Format | RTSP URL Example | Notes |
 |---|---|---|
 | **Root (Simplest)** | `rtsp://<camera-ip>:554/` | 1920x1080 H.264 + Synchronized L16 Audio |
-| **Named Path (Optional)** | `rtsp://<camera-ip>:554/live` or `/main_ch` | Any sub-path works interchangeably |
+| **Named Path (Optional)** | `rtsp://<camera-ip>:554/live` or `/main_ch` | Any other path works interchangeably |
+| **Substream** | `rtsp://<camera-ip>:554/sub` or `/stream2` | 640x360 H.264 (~50-400 kbps) + the same audio; for grids, previews and motion detection |
 
 *(Note: `rtsp://<camera-ip>:554/main_ch` was the legacy path used by the original Tuya firmware, which continues to work seamlessly).*
 

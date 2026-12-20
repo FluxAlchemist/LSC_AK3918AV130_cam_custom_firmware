@@ -48,17 +48,35 @@
  * anyka_ipc state), DEACTIVATE returns an error (ignored) and close is a
  * no-op with respect to chn_dev+0x30.
  * ------------------------------------------------------------------------- */
+/* The two channels: the main stream exactly as before, and the substream. */
+const venc_cfg_t g_venc_main_cfg = {
+    .name = "main", .dev = DEV_VENC_CHN0, .chn_id = 0, .vi_chn = 0,
+    .width = ENC_WIDTH, .height = ENC_HEIGHT, .fps = ENC_FPS, .gop = ENC_GOP,
+    .max_kbps = 1536, .level = 40, .venc_size = ENC_VENC_SIZE,
+};
+const venc_cfg_t g_venc_sub_cfg = {
+    .name = "sub", .dev = DEV_VENC_CHN1, .chn_id = SUB_ENC_CHN, .vi_chn = 1,
+    .width = SUB_ENC_WIDTH, .height = SUB_ENC_HEIGHT, .fps = ENC_FPS, .gop = ENC_GOP,
+    .max_kbps = SUB_ENC_KBPS, .level = SUB_ENC_LEVEL, .venc_size = SUB_ENC_VENC_SIZE,
+};
+
 void venc_reset_stale_channel(void)
 {
-    int fd = open(DEV_VENC_CHN0, O_RDWR | O_NONBLOCK);
+    venc_reset_stale_channel_ex(&g_venc_main_cfg);
+    venc_reset_stale_channel_ex(&g_venc_sub_cfg);
+}
+
+void venc_reset_stale_channel_ex(const venc_cfg_t *cfg)
+{
+    int fd = open(cfg->dev, O_RDWR | O_NONBLOCK);
     if (fd < 0) return;
 
-    uint32_t chn_id = 0;
+    uint32_t chn_id = cfg->chn_id;
     int ret = ioctl(fd, VENC_IOCTL_DEACTIVATE, &chn_id);
-    printf("[ak_rtsp] venc_reset_stale: DEACTIVATE ret=%d errno=%d\n", ret, errno);
+    printf("[ak_rtsp] venc_reset_stale %s: DEACTIVATE ret=%d errno=%d\n", cfg->name, ret, errno);
 
     close(fd);
-    printf("[ak_rtsp] venc channel reset done\n");
+    printf("[ak_rtsp] venc %s channel reset done\n", cfg->name);
 }
 
 /* -------------------------------------------------------------------------
@@ -90,15 +108,15 @@ void venc_reset_stale_channel(void)
  * Ring pool size = Σ ((block_size + 31) & ~31) over all N blocks.
  * For H264 Main 1920×1080 with MMA: 8 blocks, total = 4120384 (ENC_RING_SIZE).
  * ------------------------------------------------------------------------- */
-static uint32_t venc_query_ring_pool_size(void)
+static uint32_t venc_query_ring_pool_size(const venc_cfg_t *cfg)
 {
     uint32_t buf[21];
     memset(buf, 0, sizeof(buf));
 
     buf[0] = H264_PROFILE_IDC_MAIN;          /* profile_idc = Main */
     buf[1] = 1;                               /* chroma_mode = YUV420 */
-    ((uint16_t *)buf)[4] = ENC_WIDTH;         /* width  */
-    ((uint16_t *)buf)[5] = ENC_HEIGHT;        /* height */
+    ((uint16_t *)buf)[4] = (uint16_t)cfg->width;   /* width  */
+    ((uint16_t *)buf)[5] = (uint16_t)cfg->height;  /* height */
     ((uint16_t *)buf)[6] = 60;                /* max_fps = 60 */
     ((uint16_t *)buf)[7] = 0;                 /* smart_mode = 0 */
     ((uint8_t  *)buf)[28] = 1;               /* hardcoded 1 */
@@ -107,12 +125,12 @@ static uint32_t venc_query_ring_pool_size(void)
 
     if (ioctl(g_venc_fd, VENC_IOCTL_QUERY_DMA, buf) < 0) {
         perror("VENC_IOCTL_QUERY_DMA");
-        printf("[ak_rtsp] QUERY_DMA failed; falling back to ENC_RING_SIZE=%u\n", ENC_RING_SIZE);
+        printf("[ak_rtsp] QUERY_DMA %s failed; falling back to ENC_RING_SIZE=%u\n", cfg->name, ENC_RING_SIZE);
         return ENC_RING_SIZE;
     }
 
     uint32_t count = buf[0];
-    printf("[ak_rtsp] QUERY_DMA: %u DMA blocks required\n", count);
+    printf("[ak_rtsp] QUERY_DMA %s: %u DMA blocks required\n", cfg->name, count);
     if (count == 0 || count > 20) {
         printf("[ak_rtsp] QUERY_DMA: unexpected count %u; falling back to ENC_RING_SIZE\n", count);
         return ENC_RING_SIZE;
@@ -140,9 +158,14 @@ static uint32_t venc_query_ring_pool_size(void)
  * ------------------------------------------------------------------------- */
 int venc_create_pool(void)
 {
+    return venc_create_pool_ex(&g_venc_main_cfg, g_chn0_fd, &g_venc_virt, &g_venc_phys);
+}
+
+int venc_create_pool_ex(const venc_cfg_t *cfg, int chn_fd, void **virt, uint32_t *kv_base)
+{
     printf("[ak_rtsp] sizeof(venc_dma_pool_desc)=%d\n", (int)sizeof(struct venc_dma_pool_desc));
 
-    uint32_t ring_size = venc_query_ring_pool_size();
+    uint32_t ring_size = venc_query_ring_pool_size(cfg);
 
     struct venc_dma_pool_desc pool;
 
@@ -150,7 +173,7 @@ int venc_create_pool(void)
     pool.create      = 1;
     pool.is_external = 0;
     pool.pool_size   = ring_size;
-    if (ioctl(g_chn0_fd, VENC_IOCTL_CREATE_POOL, &pool) < 0) {
+    if (ioctl(chn_fd, VENC_IOCTL_CREATE_POOL, &pool) < 0) {
         perror("VENC_IOCTL_CREATE_POOL ring");
         return -1;
     }
@@ -158,8 +181,8 @@ int venc_create_pool(void)
     memset(&pool, 0, sizeof(pool));
     pool.create      = 1;
     pool.is_external = 1;
-    pool.pool_size   = ENC_VENC_SIZE;
-    if (ioctl(g_chn0_fd, VENC_IOCTL_CREATE_POOL, &pool) < 0) {
+    pool.pool_size   = cfg->venc_size;
+    if (ioctl(chn_fd, VENC_IOCTL_CREATE_POOL, &pool) < 0) {
         perror("VENC_IOCTL_CREATE_POOL ext");
         return -1;
     }
@@ -177,16 +200,16 @@ int venc_create_pool(void)
      * Confirmed from run log: frame_offset=0xc62120a0, kv_base=0xc61f6000
      *   → ring offset = 0x1c0a0 = 115,872 bytes  (within 777,600-byte ring ✓)
      * Using phys_base2 (0x81ad0000) gives a wild pointer → segfault. */
-    g_venc_phys = pool.phys_base;   /* kernel virtual base — used for frame_offset arithmetic */
+    *kv_base = pool.phys_base;   /* kernel virtual base — used for frame_offset arithmetic */
 
-    g_venc_virt = mmap(NULL, ENC_VENC_SIZE, PROT_READ | PROT_WRITE,
-                       MAP_SHARED, g_chn0_fd, 0);
-    if (g_venc_virt == MAP_FAILED) {
+    *virt = mmap(NULL, cfg->venc_size, PROT_READ | PROT_WRITE,
+                 MAP_SHARED, chn_fd, 0);
+    if (*virt == MAP_FAILED) {
         perror("mmap venc");
         return -1;
     }
-    printf("[ak_rtsp] venc DMA virt=%p kv_base=0x%08x phys=0x%08x\n",
-           g_venc_virt, g_venc_phys, pool.phys_base2);
+    printf("[ak_rtsp] venc %s DMA virt=%p kv_base=0x%08x phys=0x%08x\n",
+           cfg->name, *virt, *kv_base, pool.phys_base2);
     return 0;
 }
 
@@ -201,14 +224,19 @@ int venc_create_pool(void)
  * ------------------------------------------------------------------------- */
 int venc_create_encoder(void)
 {
+    return venc_create_encoder_ex(&g_venc_main_cfg, g_chn0_fd);
+}
+
+int venc_create_encoder_ex(const venc_cfg_t *cfg, int chn_fd)
+{
     struct venc_create_enc_req req;
     memset(&req, 0, sizeof(req));
 
-    req.chn_id               = 0;
+    req.chn_id               = cfg->chn_id;
     req.enc.codec_type_code  = H264_PROFILE_IDC_MAIN;
     req.enc.chroma_mode      = 1;    /* CHROMA_4_2_0 */
-    req.enc.width            = ENC_WIDTH;
-    req.enc.height           = ENC_HEIGHT;
+    req.enc.width            = cfg->width;
+    req.enc.height           = cfg->height;
     /* CORRECTED (2026-07-04, isp_hook.c CREATE_ENC byte-exact capture —
      * ExtractedData/isp_hook_n.log, "CREATE_ENC #1 chn_id=0"): stock uses
      * VENC_RC_VBRP (5), NOT VENC_RC_AVBR (0). This was the actual root cause
@@ -225,13 +253,13 @@ int venc_create_encoder(void)
      * (0x40-0x5f) sub-struct at all — still the hardware-confirmed-safe
      * values below, per the crash history below. */
     req.enc.rc_mode          = VENC_RC_VBRP;
-    req.enc.fps              = ENC_FPS;
-    req.enc.goplen           = ENC_GOP;
+    req.enc.fps              = cfg->fps;
+    req.enc.goplen           = cfg->gop;
     req.enc.max_fps          = 0;    /* stock sends 0 for both channels (isp_hook_n.log) */
-    req.enc.enc_level        = 40;   /* H.264 Level 4.0 */
+    req.enc.enc_level        = cfg->level;   /* 40 = H.264 Level 4.0 (main), 30 = 3.0 (sub) */
     req.enc.qp_or_kbps       = 28;   /* VBR+: minqp (stock isp_hook_n.log capture) */
     req.enc.qp2              = 43;   /* VBR+: maxqp */
-    req.enc.max_kbps_vbrp    = 1536; /* VBR+: max_kbps */
+    req.enc.max_kbps_vbrp    = cfg->max_kbps; /* VBR+: max_kbps (main 1536, as stock) */
     req.enc.initqp_vbrp      = 99;   /* VBR+: initqp — the "99" belongs here, not qp_or_kbps */
     req.smart.smart_mode     = 0;
     req.smart.smart_goplen   = 100;
@@ -311,7 +339,7 @@ int venc_create_encoder(void)
     printf("============================================\n");
 
     printf("[ak_rtsp] calling CREATE_ENC...\n");
-    int ret = ioctl(g_chn0_fd, VENC_IOCTL_CREATE_ENC, &req);
+    int ret = ioctl(chn_fd, VENC_IOCTL_CREATE_ENC, &req);
 #ifdef DEBUG_IOCTL_DUMP
     {
         int f = open("/tmp/ak_rtsp_ioctl_dump.log", O_WRONLY|O_CREAT|O_APPEND, 0644);
@@ -341,16 +369,21 @@ int venc_create_encoder(void)
  * ------------------------------------------------------------------------- */
 int venc_bind_vi(void)
 {
+    return venc_bind_vi_ex(&g_venc_main_cfg, g_chn0_fd);
+}
+
+int venc_bind_vi_ex(const venc_cfg_t *cfg, int chn_fd)
+{
     struct venc_bind_vi_req bind;
     memset(&bind, 0, sizeof(bind));
-    bind.venc_chn_id   = 0;
-    bind.vi_chn_packed = 0;  /* (dev_idx=0 << 8) | vi_chn=0 */
-    bind.frame_rate    = ENC_FPS; /* stock: 15 (was ENC_WIDTH) */
+    bind.venc_chn_id   = cfg->chn_id;
+    bind.vi_chn_packed = cfg->vi_chn;  /* (dev_idx=0 << 8) | vi_chn */
+    bind.frame_rate    = cfg->fps; /* stock: 15 (was ENC_WIDTH) */
     bind.frame_depth   = 200;     /* stock: 200 (was ENC_HEIGHT) */
     bind.encode_mode   = 1;  /* kernel mode */
 
-    printf("[ak_rtsp] calling BIND_VI_CHN...\n");
-    if (ioctl(g_chn0_fd, VENC_IOCTL_BIND_VI_CHN, &bind) < 0) {
+    printf("[ak_rtsp] calling BIND_VI_CHN (%s: venc %u -> vi %u)...\n", cfg->name, cfg->chn_id, cfg->vi_chn);
+    if (ioctl(chn_fd, VENC_IOCTL_BIND_VI_CHN, &bind) < 0) {
         perror("VENC_IOCTL_BIND_VI_CHN");
         return -1;
     }
@@ -368,18 +401,66 @@ int venc_bind_vi(void)
 
 int venc_activate(void)
 {
-    uint32_t chn_id = 0;
+    return venc_activate_ex(&g_venc_main_cfg, g_chn0_fd);
+}
+
+int venc_activate_ex(const venc_cfg_t *cfg, int chn_fd)
+{
+    uint32_t chn_id = cfg->chn_id;
 #if VENC_STOCK_PRE_ACTIVATE
     /* Replayed from stock (isp_hook capture 2026-10-28): 0xf3 with chn_id 0
      * right before ACTIVATE. Meaning unknown; a failure is logged, not fatal. */
-    if (ioctl(g_chn0_fd, VENC_IOCTL_PRE_ACTIVATE, &chn_id) < 0)
+    if (ioctl(chn_fd, VENC_IOCTL_PRE_ACTIVATE, &chn_id) < 0)
         perror("VENC_IOCTL_PRE_ACTIVATE");
 #endif
-    printf("[ak_rtsp] calling ACTIVATE...\n");
-    if (ioctl(g_chn0_fd, VENC_IOCTL_ACTIVATE, &chn_id) < 0) {
+    printf("[ak_rtsp] calling ACTIVATE (%s)...\n", cfg->name);
+    if (ioctl(chn_fd, VENC_IOCTL_ACTIVATE, &chn_id) < 0) {
         perror("VENC_IOCTL_ACTIVATE");
         return -1;
     }
     printf("[ak_rtsp] ACTIVATE OK\n");
     return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * The substream's encoder: channel 1, the same sequence as channel 0 (after
+ * channel 0 is fully up, so QUERY_DMA's cached config is this channel's when
+ * its CREATE_POOL/CREATE_ENC read it). Any failure undoes what was done and
+ * leaves g_chn1_fd at -1: the camera then runs with the main stream only.
+ * ------------------------------------------------------------------------- */
+int venc_open_sub(void)
+{
+    const venc_cfg_t *cfg = &g_venc_sub_cfg;
+    int fd = open(cfg->dev, O_RDWR | O_NONBLOCK);
+    if (fd < 0) {
+        perror("[ak_rtsp] substream: open " DEV_VENC_CHN1);
+        return -1;
+    }
+    void *virt = MAP_FAILED;
+    uint32_t kv = 0;
+    const char *step = "CREATE_POOL";
+    if (venc_create_pool_ex(cfg, fd, &virt, &kv) < 0) goto fail;
+    step = "CREATE_ENC";
+    if (venc_create_encoder_ex(cfg, fd) < 0) goto fail;
+    step = "BIND_VI_CHN";
+    if (venc_bind_vi_ex(cfg, fd) < 0) goto fail;
+    step = "ACTIVATE";
+    if (venc_activate_ex(cfg, fd) < 0) goto fail;
+
+    g_chn1_fd = fd;
+    g_venc1_virt = virt;
+    g_venc1_phys = kv;
+    printf("[ak_rtsp] substream %dx%d @ %d fps, %d kbps max: running\n",
+           cfg->width, cfg->height, cfg->fps, cfg->max_kbps);
+    return 0;
+
+fail:
+    printf("[ak_rtsp] substream: %s failed; carrying on with the main stream only\n", step);
+    {
+        uint32_t chn_id = cfg->chn_id;
+        ioctl(fd, VENC_IOCTL_DEACTIVATE, &chn_id);
+    }
+    if (virt != MAP_FAILED) munmap(virt, cfg->venc_size);
+    close(fd);
+    return -1;
 }
